@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Homelab Netmap</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.2/cytoscape.min.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">◉ netmap</div>
+  <div class="group">
+    <input id="subnet" placeholder="192.168.1.0/24" size="16" title="Subnet to discover">
+    <button id="btn-discover" class="primary" title="Ping sweep + nmap -sn + ARP cache + rDNS">Discover</button>
+  </div>
+  <div class="group">
+    <button data-scan='{"kind":"ports","targets":["@up"],"profile":"quick"}' title="Top-100 TCP on every online host">Quick ports: all</button>
+    <button data-scan='{"kind":"ports","targets":["@up"],"profile":"standard"}' title="Top-1000 TCP + versions on every online host">Services: all</button>
+    <details class="menu">
+      <summary>More scans ▾</summary>
+      <div class="menu-body">
+        <button data-scan='{"kind":"broadcast"}'>Broadcast discovery (mDNS / UPnP / WSD)</button>
+        <button data-scan='{"kind":"traceroute","targets":["1.1.1.1"]}'>Trace WAN path (double-NAT check)</button>
+        <button data-scan='{"kind":"os","targets":["@up"]}'>OS detection: all</button>
+        <button data-scan='{"kind":"scripts","targets":["@up"],"script_set":"safe"}'>Safe NSE scripts: all</button>
+        <button data-scan='{"kind":"scripts","targets":["@up"],"script_set":"auth"}'>Weak-auth checks: all</button>
+        <button data-scan='{"kind":"docker"}'>Docker inventory (this host)</button>
+        <button data-scan='{"kind":"tailscale"}'>Tailscale peers</button>
+        <hr>
+        <button id="btn-add-host">Add host manually…</button>
+        <a href="/api/report.md" target="_blank">Open Markdown report</a>
+        <a href="/api/export.json">Export JSON</a>
+      </div>
+    </details>
+  </div>
+  <div class="group grow">
+    <input id="search" placeholder="Search IP, name, vendor, port…" class="grow">
+  </div>
+  <div class="group">
+    <select id="layout" title="Layout">
+      <option value="breadthfirst">Tree</option>
+      <option value="cose">Force</option>
+      <option value="concentric">Rings (by risk)</option>
+    </select>
+    <button id="btn-relayout" title="Re-run layout and forget saved positions">↻</button>
+    <label class="chk"><input type="checkbox" id="show-down" checked> offline</label>
+  </div>
+  <div id="summary" class="group"></div>
+</header>
+<div id="banner" class="banner hidden"></div>
+<main>
+  <div id="cy"></div>
+  <div id="legend"></div>
+  <aside>
+    <nav class="tabs">
+      <button data-tab="details" class="active">Details</button>
+      <button data-tab="findings">Weak points</button>
+      <button data-tab="activity">Activity</button>
+    </nav>
+    <section id="tab-details" class="tab active"><p class="muted">Click a node to see details, edit its label/role and run scans against it.<br><br>Start with <b>Discover</b>, then <b>Quick ports: all</b>.</p></section>
+    <section id="tab-findings" class="tab"></section>
+    <section id="tab-activity" class="tab"></section>
+  </aside>
+</main>
+<footer id="jobs"></footer>
+<dialog id="log-dialog">
+  <div class="dlg-head"><b id="log-title"></b><span class="grow"></span><button id="log-cancel">Cancel job</button><button id="log-close">Close</button></div>
+  <pre id="log-body"></pre>
+</dialog>
+<script src="/static/app.js"></script>
+</body>
+</html>

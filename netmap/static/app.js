@@ -1,0 +1,458 @@
+/* netmap frontend: Cytoscape graph + details/findings/activity panels + job tracking */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtTime = (t) => (t ? new Date(t * 1000).toLocaleString() : "—");
+const ago = (t) => {
+  if (!t) return "never";
+  const s = Date.now() / 1000 - t;
+  if (s < 90) return `${Math.round(s)}s ago`;
+  if (s < 5400) return `${Math.round(s / 60)}m ago`;
+  if (s < 129600) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).detail || msg; } catch {}
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+const SEV = ["info", "low", "medium", "high", "critical"];
+const RISK_COLOR = ["#46c98b", "#6cc3ff", "#f5c542", "#ff8c42", "#ff4d6d"];
+const TYPES = {
+  internet: { shape: "star", color: "#4ea1ff", label: "Internet" },
+  hop: { shape: "diamond", color: "#5b6b80", label: "WAN hop" },
+  router: { shape: "diamond", color: "#2f81f7", label: "Router" },
+  network: { shape: "diamond", color: "#2aa198", label: "Switch / AP" },
+  segment: { shape: "round-rectangle", color: "#394656", label: "LAN segment" },
+  "this-host": { shape: "round-rectangle", color: "#8957e5", label: "This host" },
+  server: { shape: "rectangle", color: "#3fb950", label: "Server" },
+  nas: { shape: "barrel", color: "#d29922", label: "NAS" },
+  workstation: { shape: "rectangle", color: "#6e7bf2", label: "Workstation" },
+  mobile: { shape: "round-tag", color: "#bc8cff", label: "Mobile" },
+  iot: { shape: "ellipse", color: "#e3b341", label: "IoT" },
+  camera: { shape: "pentagon", color: "#f778ba", label: "Camera" },
+  printer: { shape: "cut-rectangle", color: "#9aa5b1", label: "Printer" },
+  media: { shape: "ellipse", color: "#58a6ff", label: "Media / TV" },
+  vm: { shape: "rectangle", color: "#56d364", label: "VM" },
+  unknown: { shape: "ellipse", color: "#6b7785", label: "Unknown" },
+  "docker-net": { shape: "hexagon", color: "#1d63ed", label: "Docker net" },
+  container: { shape: "round-rectangle", color: "#2496ed", label: "Container" },
+  tailnet: { shape: "octagon", color: "#7d5fff", label: "Tailnet" },
+  "ts-peer": { shape: "round-octagon", color: "#9f8cff", label: "Tailscale peer" },
+};
+const USER_TYPES = ["", "router", "network", "server", "vm", "nas", "workstation", "mobile", "iot", "camera", "printer", "media", "unknown"];
+
+let cy;
+let state = { selected: null, graph: null, jobs: [], profiles: null, env: null, lastJobStates: {} };
+const POS_KEY = "netmap.positions";
+const loadPositions = () => { try { return JSON.parse(localStorage.getItem(POS_KEY) || "{}"); } catch { return {}; } };
+const savePositions = () => {
+  try {
+    const pos = {};
+    cy.nodes().forEach((n) => { pos[n.id()] = n.position(); });
+    localStorage.setItem(POS_KEY, JSON.stringify(pos));
+  } catch {}
+};
+
+// ------------------------------------------------------------------ graph
+function initCy() {
+  cy = cytoscape({
+    container: $("#cy"),
+    wheelSensitivity: 0.25,
+    minZoom: 0.15,
+    maxZoom: 3,
+    style: [
+      {
+        selector: "node",
+        style: {
+          label: "data(label)", "text-wrap": "wrap", "text-valign": "bottom", "text-margin-y": 4,
+          "font-size": 9, color: getComputedStyle(document.body).getPropertyValue("--text") || "#ddd",
+          "text-outline-width": 2, "text-outline-color": getComputedStyle(document.body).getPropertyValue("--bg") || "#111",
+          shape: (n) => (TYPES[n.data("type")] || TYPES.unknown).shape,
+          "background-color": (n) => (TYPES[n.data("type")] || TYPES.unknown).color,
+          width: (n) => (n.data("group") === "host" ? 22 + Math.min(n.data("nports") || 0, 20) * 1.3 : 26),
+          height: (n) => (n.data("group") === "host" ? 22 + Math.min(n.data("nports") || 0, 20) * 1.3 : 26),
+          "border-width": (n) => (n.data("group") === "host" ? 3 : 0),
+          "border-color": (n) => RISK_COLOR[n.data("risk") || 0],
+        },
+      },
+      { selector: 'node[type="internet"]', style: { width: 46, height: 46, "font-size": 11, "font-weight": "bold" } },
+      { selector: 'node[type="segment"]', style: { width: 70, height: 26, "text-valign": "center", "text-margin-y": 0, "font-size": 9, color: "#fff", "text-outline-width": 0 } },
+      { selector: 'node[type="router"]', style: { width: 44, height: 44 } },
+      { selector: 'node[type="this-host"]', style: { width: 38, height: 38 } },
+      { selector: 'node[type="container"]', style: { width: 14, height: 14, "font-size": 7 } },
+      { selector: 'node[status="down"]', style: { opacity: 0.35, "border-style": "dashed" } },
+      { selector: "node[?critical]", style: { "underlay-color": "#ffd166", "underlay-padding": 5, "underlay-opacity": 0.35, "underlay-shape": "ellipse" } },
+      { selector: "node:selected", style: { "overlay-color": "#4ea1ff", "overlay-opacity": 0.25, "overlay-padding": 6 } },
+      { selector: "node.match", style: { "overlay-color": "#f5c542", "overlay-opacity": 0.35, "overlay-padding": 8 } },
+      { selector: "node.faded, edge.faded", style: { opacity: 0.12 } },
+      {
+        selector: "edge",
+        style: {
+          width: 1.4, "line-color": "#3a4757", "curve-style": "bezier", "target-arrow-shape": "none",
+          label: "data(label)", "font-size": 7, color: "#8392a5", "text-rotation": "autorotate",
+        },
+      },
+      { selector: 'edge[kind="wan"]', style: { width: 3, "line-color": "#4ea1ff" } },
+      { selector: 'edge[kind="uplink"]', style: { width: 2, "line-color": "#2aa198" } },
+      { selector: 'edge[kind="docker"]', style: { "line-color": "#2496ed", "line-style": "dotted" } },
+      { selector: 'edge[kind="vpn"]', style: { "line-color": "#7d5fff", "line-style": "dashed" } },
+      { selector: 'edge[kind="manual"]', style: { "line-color": "#e3b341", width: 2 } },
+    ],
+  });
+  cy.on("tap", "node", (e) => selectNode(e.target.id()));
+  cy.on("tap", (e) => { if (e.target === cy) clearFocus(); });
+  cy.on("dragfree", "node", savePositions);
+  renderLegend();
+}
+
+function renderLegend() {
+  const used = new Set(cy ? cy.nodes().map((n) => n.data("type")) : []);
+  const types = Object.entries(TYPES).filter(([k]) => used.has(k));
+  $("#legend").innerHTML =
+    types.map(([, t]) => `<span><i style="background:${t.color}"></i>${t.label}</span>`).join("") +
+    `<span style="width:100%"></span>Ring = risk: ` +
+    SEV.map((s, i) => `<span><i style="background:${RISK_COLOR[i]}"></i>${i === 0 ? "ok/info" : s}</span>`).join("") +
+    `<span>size = open ports · faded = offline</span>`;
+}
+
+function runLayout(fit = true, animate = true) {
+  const name = $("#layout").value;
+  const opts = { name, animate, animationDuration: 500, fit, padding: 40 };
+  if (name === "breadthfirst") Object.assign(opts, { roots: cy.$("#internet"), spacingFactor: 1.1, directed: false, circle: false });
+  if (name === "cose") Object.assign(opts, { nodeRepulsion: 9000, idealEdgeLength: 80, gravity: 0.3, numIter: 1500 });
+  if (name === "concentric") Object.assign(opts, {
+    concentric: (n) => (n.id() === "internet" ? 10 : n.data("type") === "router" ? 9 : n.data("group") === "infra" ? 8 : 5 - (n.data("risk") || 0)),
+    levelWidth: () => 1, minNodeSpacing: 20,
+  });
+  const l = cy.layout(opts);
+  l.on("layoutstop", savePositions);
+  l.run();
+}
+
+async function refreshGraph({ relayout = false } = {}) {
+  const g = await api("/api/graph");
+  state.graph = g;
+  const saved = loadPositions();
+  const incoming = new Set([...g.elements.nodes, ...g.elements.edges].map((e) => e.data.id));
+  cy.batch(() => {
+    cy.elements().forEach((el) => { if (!incoming.has(el.id())) el.remove(); });
+    let newNodes = 0;
+    for (const n of g.elements.nodes) {
+      const ex = cy.getElementById(n.data.id);
+      if (ex.length) ex.data(n.data);
+      else {
+        const pos = saved[n.data.id];
+        cy.add({ group: "nodes", data: n.data, position: pos || undefined });
+        if (!pos) newNodes++;
+      }
+    }
+    for (const e of g.elements.edges) {
+      const ex = cy.getElementById(e.data.id);
+      if (ex.length) ex.data(e.data);
+      else cy.add({ group: "edges", data: e.data });
+    }
+    applyFilters();
+    if (relayout || newNodes > 0) {
+      const all = newNodes === cy.nodes().length;
+      setTimeout(() => runLayout(relayout || all, !all), 0);
+    } else if (!state.fitted) { cy.fit(undefined, 40); }
+    state.fitted = true;
+  });
+  renderSummary(g);
+  renderLegend();
+}
+
+function applyFilters() {
+  const showDown = $("#show-down").checked;
+  cy.nodes().forEach((n) => n.style("display", !showDown && n.data("status") === "down" ? "none" : "element"));
+  const q = $("#search").value.trim().toLowerCase();
+  cy.nodes().removeClass("match");
+  if (q) {
+    cy.nodes().forEach((n) => {
+      const d = n.data();
+      const hay = [d.label, d.ip, d.vendor, d.type, (d.tags || []).join(" "), (d.ports || []).join(" "), d.image].join(" ").toLowerCase();
+      if (hay.includes(q)) n.addClass("match");
+    });
+  }
+}
+
+function renderSummary(g) {
+  const s = g.summary || {};
+  const chips = ["critical", "high", "medium", "low"].filter((k) => s[k]).map((k) => `<span class="chip sev-${k}" data-sev="${k}">${s[k]} ${k}</span>`).join("");
+  $("#summary").innerHTML = `<span class="muted">${g.counts.up}/${g.counts.hosts} up</span> ${chips || '<span class="chip sev-info">no findings</span>'}`;
+  $$("#summary .chip").forEach((c) => (c.onclick = () => switchTab("findings")));
+}
+
+function focusNode(id) {
+  const n = cy.getElementById(id);
+  if (!n.length) return;
+  cy.elements().addClass("faded");
+  n.closedNeighborhood().removeClass("faded");
+  cy.animate({ center: { eles: n }, zoom: Math.max(cy.zoom(), 1.1) }, { duration: 400 });
+  cy.$(":selected").unselect();
+  n.select();
+}
+function clearFocus() { cy.elements().removeClass("faded"); }
+
+// ------------------------------------------------------------------ details panel
+function switchTab(t) {
+  $$(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === t));
+  $$(".tab").forEach((s) => s.classList.toggle("active", s.id === `tab-${t}`));
+  if (t === "findings") renderFindings();
+  if (t === "activity") renderActivity();
+}
+
+async function selectNode(id) {
+  state.selected = id;
+  focusNode(id);
+  switchTab("details");
+  const n = cy.getElementById(id);
+  const d = n.data();
+  if (id.startsWith("host:")) return renderHost(d.ip);
+  const box = $("#tab-details");
+  const rows = Object.entries(d).filter(([k, v]) => !["id", "group", "label"].includes(k) && v !== "" && v != null);
+  box.innerHTML = `<h2>${esc(d.label).replace(/\n/g, " · ")}</h2><p class="muted">${esc((TYPES[d.type] || {}).label || d.type)}</p>
+    <div class="kv">${rows.map(([k, v]) => `<div>${esc(k)}</div><div>${esc(Array.isArray(v) ? v.join(", ") : v)}</div>`).join("")}</div>
+    ${d.type === "internet" ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"traceroute","targets":["1.1.1.1"]}'>Trace path to 1.1.1.1</button></div>` : ""}
+    ${d.type === "segment" ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"discover","subnet":"${esc(d.label.split("\n")[1])}"}'>Re-discover segment</button><button data-act='{"kind":"broadcast"}'>Broadcast discovery</button></div>` : ""}
+    ${d.type === "docker-net" || d.type === "container" ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"docker"}'>Refresh Docker inventory</button></div>` : ""}
+    ${d.type === "hop" && d.ip ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"ports","targets":["${esc(d.ip)}"],"profile":"quick"}'>Quick port scan</button></div>` : ""}`;
+  bindActs(box);
+}
+
+function portRows(ports) {
+  const list = Object.values(ports || {}).sort((a, b) => a.port - b.port);
+  if (!list.length) return '<p class="muted">No port data yet.</p>';
+  return `<table><tr><th>Port</th><th>Service</th><th>Product / version</th><th>Seen</th></tr>${list.map((p) => {
+    const scripts = Object.entries(p.scripts || {});
+    return `<tr><td class="port">${p.port}/${p.proto}${p.state !== "open" ? ` <span class="muted">${esc(p.state)}</span>` : ""}</td>
+      <td>${esc(p.service || "")}${p.tunnel ? ` <span class="tag">${esc(p.tunnel)}</span>` : ""}</td>
+      <td>${esc([p.product, p.version, p.extrainfo && `(${p.extrainfo})`].filter(Boolean).join(" "))}
+      ${scripts.map(([sid, out]) => `<details class="script"><summary>${esc(sid)}</summary><pre>${esc(out)}</pre></details>`).join("")}</td>
+      <td class="muted">${ago(p.last_seen)}</td></tr>`;
+  }).join("")}</table>`;
+}
+
+function findingHtml(f, withIgnore) {
+  return `<div class="finding ${f.severity}" data-ip="${esc(f.ip || "")}">
+    <div class="row"><span class="chip sev-${f.severity}">${f.severity}</span><span class="t">${esc(f.title)}</span>
+    <span class="grow"></span>${withIgnore ? `<button class="small" data-ignore="${esc(f.id)}" title="Accept risk / hide">ignore</button>` : f.ip ? `<span class="muted">${esc(f.ip)}</span>` : ""}</div>
+    <div class="d">${esc(f.detail)}</div></div>`;
+}
+
+async function renderHost(ip) {
+  const box = $("#tab-details");
+  let h;
+  try { h = await api(`/api/hosts/${encodeURIComponent(ip)}`); } catch (e) { box.innerHTML = `<p>${esc(e.message)}</p>`; return; }
+  const hostOptions = Object.values(state.graph.elements.nodes).filter((n) => n.data.group === "host" && n.data.ip !== ip)
+    .map((n) => n.data).sort((a, b) => a.label.localeCompare(b.label));
+  const priv = state.profiles?.privileged;
+  const t = (k) => JSON.stringify({ ...k, targets: [ip] }).replace(/'/g, "&#39;");
+  box.innerHTML = `
+    <h2>${esc(h.label || h.hostnames[0] || ip)}</h2>
+    <p class="muted">${esc(ip)} · ${esc((TYPES[h.type || h.guessed_type] || {}).label || h.guessed_type)} · <b style="color:${h.status === "up" ? "var(--ok)" : "var(--crit)"}">${esc(h.status)}</b> · seen ${ago(h.last_seen)}</p>
+    <h3>Scan this host</h3>
+    <div class="actions">
+      <button data-act='${t({ kind: "ports", profile: "quick" })}'>Quick ports</button>
+      <button data-act='${t({ kind: "ports", profile: "standard" })}'>Services (top 1000)</button>
+      <button data-act='${t({ kind: "ports", profile: "full" })}'>All 65535</button>
+      <button data-act='${t({ kind: "ports", profile: "udp" })}' ${priv ? "" : 'disabled title="needs root / nmap caps"'}>UDP top 50</button>
+      <button data-act='${t({ kind: "os" })}'>OS detect${priv ? "" : " (TTL)"}</button>
+      <button data-act='${t({ kind: "scripts", script_set: "safe" })}'>Safe scripts</button>
+      <button data-act='${t({ kind: "scripts", script_set: "auth" })}'>Weak-auth checks</button>
+      <button data-act='${t({ kind: "scripts", script_set: "vulners" })}'>CVE lookup</button>
+      <button data-act='${t({ kind: "scripts", script_set: "vuln" })}' class="danger" title="Intrusive NSE vuln scripts">Vuln scripts</button>
+      <button data-act='${t({ kind: "traceroute" })}'>Traceroute</button>
+    </div>
+    <div class="actions" style="margin-top:6px"><input id="custom-ports" placeholder="custom ports e.g. 22,80,8000-8100" class="grow"><button id="btn-custom-ports">Scan</button></div>
+
+    <h3>Weak points (${h.findings.length})</h3>
+    ${h.findings.map((f) => findingHtml(f, true)).join("") || '<p class="muted">Nothing flagged.</p>'}
+    ${h.ignored.length ? `<p class="muted">${h.ignored.length} ignored · <a href="#" id="unignore">restore</a></p>` : ""}
+
+    <h3>Open ports</h3>
+    ${portRows(h.ports)}
+
+    <h3>Your notes</h3>
+    <div class="form">
+      <label>Label</label><input id="f-label" value="${esc(h.label)}" placeholder="${esc(h.hostnames[0] || "e.g. proxmox-01")}">
+      <label>Role</label><select id="f-type">${USER_TYPES.map((x) => `<option value="${x}" ${x === h.type ? "selected" : ""}>${x ? (TYPES[x] || {}).label || x : `auto (${esc(h.guessed_type)})`}</option>`).join("")}</select>
+      <label title="Physical/logical parent: switch, AP, hypervisor…">Uplink</label><select id="f-uplink"><option value="">(LAN segment)</option>${hostOptions.map((o) => `<option value="${esc(o.ip)}" ${o.ip === h.uplink ? "selected" : ""}>${esc(o.label.replace("\n", " · "))}</option>`).join("")}</select>
+      <label>Tags</label><input id="f-tags" value="${esc((h.tags || []).join(", "))}" placeholder="prod, backup, iot-vlan">
+      <label>Critical</label><label class="chk"><input type="checkbox" id="f-critical" ${h.critical ? "checked" : ""}> alert if offline</label>
+      <label>Notes</label><textarea id="f-notes" placeholder="What runs here, credentials location, backup status…">${esc(h.notes)}</textarea>
+      <span></span><div class="actions"><button class="primary" id="btn-save">Save</button><button class="danger" id="btn-delete">Forget host</button></div>
+    </div>
+
+    <h3>Identity</h3>
+    <div class="kv">
+      <div>MAC</div><div>${esc(h.mac || "—")}</div>
+      <div>Vendor</div><div>${esc(h.vendor || "—")}</div>
+      <div>Hostnames</div><div>${esc(h.hostnames.join(", ") || "—")}</div>
+      <div>OS</div><div>${h.os ? `${esc(h.os.name)} <span class="muted">(${h.os.accuracy}% via ${esc(h.os.source || "nmap")})</span>` : "—"}</div>
+      <div>TTL / latency</div><div>${h.ttl ?? "—"} / ${h.latency_ms != null ? h.latency_ms + " ms" : "—"}</div>
+      <div>Found by</div><div>${esc((h.discovered_by || []).join(", ") || "—")}</div>
+      <div>First seen</div><div>${fmtTime(h.first_seen)}</div>
+      ${(h.mac_history || []).length ? `<div>MAC history</div><div>${h.mac_history.map((m) => esc(m.mac) + " until " + fmtTime(m.until)).join("<br>")}</div>` : ""}
+    </div>
+    ${h.services_mdns?.length ? `<h3>Broadcast-advertised services</h3><pre>${esc(h.services_mdns.join("\n"))}</pre>` : ""}
+    ${Object.keys(h.scripts || {}).length ? `<h3>Host scripts</h3>${Object.entries(h.scripts).map(([k, v]) => `<details class="script"><summary>${esc(k)}</summary><pre>${esc(v)}</pre></details>`).join("")}` : ""}
+    <h3>Scan coverage</h3>
+    <div class="kv">${Object.entries(h.scans || {}).map(([k, v]) => `<div>${esc(k)}</div><div>${ago(v)}</div>`).join("") || "<div>none</div><div></div>"}</div>`;
+  bindActs(box);
+  $("#btn-custom-ports").onclick = () => {
+    const p = $("#custom-ports").value.trim();
+    if (p) startScan({ kind: "ports", profile: "standard", targets: [ip], ports: p });
+  };
+  $("#btn-save").onclick = async () => {
+    await api(`/api/hosts/${ip}`, { method: "PATCH", body: {
+      label: $("#f-label").value.trim(), type: $("#f-type").value, uplink: $("#f-uplink").value,
+      tags: $("#f-tags").value.split(",").map((x) => x.trim()).filter(Boolean),
+      critical: $("#f-critical").checked, notes: $("#f-notes").value,
+    } });
+    await refreshGraph();
+    renderHost(ip);
+  };
+  $("#btn-delete").onclick = async () => {
+    if (!confirm(`Forget ${ip} and all its scan data?`)) return;
+    await api(`/api/hosts/${ip}`, { method: "DELETE" });
+    $("#tab-details").innerHTML = '<p class="muted">Host removed.</p>';
+    refreshGraph();
+  };
+  $$("[data-ignore]", box).forEach((b) => (b.onclick = async (e) => {
+    e.stopPropagation();
+    await api(`/api/hosts/${ip}`, { method: "PATCH", body: { ignored_findings: [...h.ignored, b.dataset.ignore] } });
+    await refreshGraph(); renderHost(ip);
+  }));
+  const un = $("#unignore");
+  if (un) un.onclick = async (e) => { e.preventDefault(); await api(`/api/hosts/${ip}`, { method: "PATCH", body: { ignored_findings: [] } }); await refreshGraph(); renderHost(ip); };
+}
+
+function bindActs(root) {
+  $$("[data-act]", root).forEach((b) => (b.onclick = () => startScan(JSON.parse(b.dataset.act))));
+}
+
+async function renderFindings() {
+  const box = $("#tab-findings");
+  box.innerHTML = '<p class="muted">Analyzing…</p>';
+  const an = await api("/api/findings");
+  const byCat = {};
+  an.findings.forEach((f) => (byCat[f.category] ||= []).push(f));
+  const showInfo = box.dataset.info === "1";
+  const fs = an.findings.filter((f) => showInfo || f.severity !== "info");
+  box.innerHTML = `<div class="actions" style="margin-bottom:8px">${["critical", "high", "medium", "low", "info"].map((s) => `<span class="chip sev-${s}">${an.summary[s] || 0} ${s}</span>`).join("")}
+    <span class="grow"></span><label class="chk"><input type="checkbox" id="show-info" ${showInfo ? "checked" : ""}> show info</label></div>
+    <p class="muted">Categories: ${Object.entries(byCat).map(([k, v]) => `${esc(k)} (${v.length})`).join(" · ")}</p>
+    ${fs.map((f) => findingHtml(f, false)).join("") || '<p class="muted">No findings. Run port/service scans to analyze exposure.</p>'}`;
+  $("#show-info").onchange = (e) => { box.dataset.info = e.target.checked ? "1" : "0"; renderFindings(); };
+  $$(".finding", box).forEach((el) => (el.onclick = () => { if (el.dataset.ip) selectNode(`host:${el.dataset.ip}`); }));
+}
+
+async function renderActivity() {
+  const ev = await api("/api/history");
+  $("#tab-activity").innerHTML = `<h3>Recent changes</h3>` + (ev.map((e) =>
+    `<div class="event"><time>${new Date(e.ts * 1000).toLocaleString()}</time>${e.ip ? `<a href="#" data-ip="${esc(e.ip)}">${esc(e.ip)}</a> ` : ""}${esc(e.message)}</div>`).join("") || '<p class="muted">No events yet.</p>');
+  $$("#tab-activity [data-ip]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); selectNode(`host:${a.dataset.ip}`); }));
+}
+
+// ------------------------------------------------------------------ jobs
+async function startScan(req) {
+  try {
+    const j = await api("/api/scan", { method: "POST", body: req });
+    state.lastJobStates[j.id] = j.state;
+    pollJobs();
+  } catch (e) { alert(`Scan failed to start: ${e.message}`); }
+}
+
+let pollTimer;
+async function pollJobs() {
+  clearTimeout(pollTimer);
+  try {
+    const list = await api("/api/jobs");
+    let finished = false;
+    for (const j of list) {
+      const prev = state.lastJobStates[j.id];
+      if (prev && prev !== j.state && ["done", "error", "cancelled"].includes(j.state)) finished = true;
+      state.lastJobStates[j.id] = j.state;
+    }
+    state.jobs = list;
+    renderJobs();
+    if (finished) {
+      await refreshGraph();
+      if (state.selected?.startsWith("host:")) renderHost(state.selected.slice(5));
+      if ($("#tab-findings").classList.contains("active")) renderFindings();
+    }
+    if ($("#log-dialog").open) refreshLog();
+    const running = list.some((j) => j.state === "running" || j.state === "queued");
+    pollTimer = setTimeout(pollJobs, running ? 1500 : 6000);
+  } catch { pollTimer = setTimeout(pollJobs, 6000); }
+}
+
+function renderJobs() {
+  const list = state.jobs.slice(0, 15);
+  $("#jobs").innerHTML = list.length ? list.map((j) =>
+    `<div class="job ${j.state}" data-id="${j.id}" title="${esc(j.log.slice(-1)[0] || "")}"><span class="dot"></span>${esc(j.title)} <span class="muted">${j.state === "running" ? "…" : j.state}</span></div>`).join("")
+    : '<span class="muted">No scans yet.</span>';
+  $$("#jobs .job").forEach((el) => (el.onclick = () => openLog(el.dataset.id)));
+}
+
+let logJob = null;
+async function openLog(id) { logJob = id; await refreshLog(); $("#log-dialog").showModal(); }
+async function refreshLog() {
+  if (!logJob) return;
+  const j = await api(`/api/jobs/${logJob}`);
+  $("#log-title").textContent = `${j.title} — ${j.state}`;
+  const body = $("#log-body");
+  const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 20;
+  body.textContent = j.log.join("\n") || "(no output yet)";
+  if (atBottom) body.scrollTop = body.scrollHeight;
+  $("#log-cancel").disabled = !["running", "queued"].includes(j.state);
+}
+$("#log-close").onclick = () => { $("#log-dialog").close(); logJob = null; };
+$("#log-cancel").onclick = async () => { await api(`/api/jobs/${logJob}/cancel`, { method: "POST" }); refreshLog(); };
+
+// ------------------------------------------------------------------ boot
+async function boot() {
+  initCy();
+  const [env, profiles] = await Promise.all([api("/api/env"), api("/api/profiles")]);
+  state.env = env; state.profiles = profiles;
+  $("#subnet").value = env.suggested_subnet || "";
+  if (!env.privileged) {
+    const b = $("#banner");
+    b.innerHTML = `Running unprivileged: discovery uses ping + ARP cache, port scans use TCP connect, OS detection falls back to TTL, UDP scans are disabled.
+      For full power grant nmap raw-socket capabilities: <code>sudo setcap cap_net_raw,cap_net_admin,cap_net_bind_service+eip ${esc(env.nmap_path)}</code> and restart. <a href="#" id="hide-banner">dismiss</a>`;
+    b.classList.remove("hidden");
+    $("#hide-banner").onclick = (e) => { e.preventDefault(); b.classList.add("hidden"); };
+  }
+  $("#btn-discover").onclick = () => startScan({ kind: "discover", subnet: $("#subnet").value.trim() });
+  $$("header [data-scan]").forEach((b) => (b.onclick = () => { startScan(JSON.parse(b.dataset.scan)); b.closest("details")?.removeAttribute("open"); }));
+  $("#btn-relayout").onclick = () => { try { localStorage.removeItem(POS_KEY); } catch {} runLayout(true); };
+  $("#layout").onchange = () => runLayout(true);
+  $("#show-down").onchange = applyFilters;
+  $("#search").oninput = applyFilters;
+  $("#search").onkeydown = (e) => { if (e.key === "Enter") { const m = cy.nodes(".match"); if (m.length) selectNode(m[0].id()); } };
+  $$(".tabs button").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
+  $("#btn-add-host").onclick = async () => {
+    const ip = prompt("IP address of the host to add (e.g. a device that never answers scans):");
+    if (!ip) return;
+    const label = prompt("Label (optional):") || "";
+    try { await api("/api/hosts", { method: "POST", body: { ip, label } }); await refreshGraph(); selectNode(`host:${ip}`); } catch (e) { alert(e.message); }
+  };
+  await refreshGraph();
+  if (cy.nodes().length <= 1) $("#tab-details").innerHTML += `<p><button class="primary" id="first-run">Discover ${esc(env.suggested_subnet || "")} now</button></p>`;
+  const fr = $("#first-run");
+  if (fr) fr.onclick = () => startScan({ kind: "discover", subnet: $("#subnet").value.trim() });
+  pollJobs();
+}
+boot();

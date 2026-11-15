@@ -1,0 +1,16 @@
+[project]
+name = "netmap"
+version = "0.1.0"
+description = "Homelab network mapper: discovery, port scans and weak-point analysis rendered as a graph"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+
+[project.scripts]
+netmap = "netmap.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
