@@ -24,6 +24,19 @@ Requires `nmap`, `iproute2`, `ping`. Optional: `tracepath`, `docker`, `tailscale
 | Traceroute | `tracepath` | Run it to a public IP to draw the WAN path and detect double NAT |
 | Docker | `docker ps / network inspect` | Needs your user in the `docker` group |
 | Tailscale | `tailscale status --json` | |
+| Zigbee | Zigbee2MQTT frontend WebSocket (`wss://host:port/api`) | Devices, LQI, battery, availability and the raw network map (real mesh links). Configure via *More scans → Zigbee2MQTT settings* |
+
+### Zigbee
+Zigbee isn't IP, so netmap reads the mesh from Zigbee2MQTT. It connects to the same
+WebSocket the frontend uses, so no MQTT credentials are needed (add `frontend.auth_token` if
+you've set one). A full scan sends `bridge/request/networkmap` (raw). The coordinator then
+queries every router's neighbor table, which takes 1–3 minutes. Many Tuya routers don't
+answer that query, so their own links are missing; the neighbors that *do* answer still report them.
+Use "Refresh device states only" for a quick LQI/battery/availability update.
+
+Mesh findings: unauthenticated frontend, permit_join left on, weak or very weak links,
+low batteries, offline devices, mains devices joined as end devices (they don't route),
+and routers that are the parent of many end devices (a single point of failure).
 
 ### Privileges
 Without root, nmap falls back to TCP-connect scans and has no OS detection, UDP or raw ARP.

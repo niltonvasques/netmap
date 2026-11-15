@@ -49,7 +49,11 @@ const TYPES = {
   container: { shape: "round-rectangle", color: "#2496ed", label: "Container" },
   tailnet: { shape: "octagon", color: "#7d5fff", label: "Tailnet" },
   "ts-peer": { shape: "round-octagon", color: "#9f8cff", label: "Tailscale peer" },
+  "zb-coordinator": { shape: "star", color: "#ff9e2c", label: "Zigbee coordinator" },
+  "zb-router": { shape: "triangle", color: "#f0b429", label: "Zigbee router" },
+  "zb-end": { shape: "ellipse", color: "#c9a227", label: "Zigbee end device" },
 };
+const lqiColor = (q) => (q >= 120 ? "#46c98b" : q >= 60 ? "#9bd45a" : q >= 30 ? "#f5c542" : "#ff4d6d");
 const USER_TYPES = ["", "router", "network", "server", "vm", "nas", "workstation", "mobile", "iot", "camera", "printer", "media", "unknown"];
 
 let cy;
@@ -91,6 +95,10 @@ function initCy() {
       { selector: 'node[type="router"]', style: { width: 44, height: 44 } },
       { selector: 'node[type="this-host"]', style: { width: 38, height: 38 } },
       { selector: 'node[type="container"]', style: { width: 14, height: 14, "font-size": 7 } },
+      { selector: 'node[type="zb-end"]', style: { width: 14, height: 14, "font-size": 7 } },
+      { selector: 'node[type="zb-router"]', style: { width: 20, height: 20, "font-size": 8 } },
+      { selector: 'node[type="zb-coordinator"]', style: { width: 34, height: 34 } },
+      { selector: 'node[group="zigbee"][group!="host"]', style: { "border-width": (n) => (n.data("risk") ? 2 : 0), "border-color": (n) => RISK_COLOR[n.data("risk") || 0] } },
       { selector: 'node[status="down"]', style: { opacity: 0.35, "border-style": "dashed" } },
       { selector: "node[?critical]", style: { "underlay-color": "#ffd166", "underlay-padding": 5, "underlay-opacity": 0.35, "underlay-shape": "ellipse" } },
       { selector: "node:selected", style: { "overlay-color": "#4ea1ff", "overlay-opacity": 0.25, "overlay-padding": 6 } },
@@ -108,6 +116,9 @@ function initCy() {
       { selector: 'edge[kind="docker"]', style: { "line-color": "#2496ed", "line-style": "dotted" } },
       { selector: 'edge[kind="vpn"]', style: { "line-color": "#7d5fff", "line-style": "dashed" } },
       { selector: 'edge[kind="manual"]', style: { "line-color": "#e3b341", width: 2 } },
+      { selector: 'edge[kind="zigbee"]', style: { "line-color": (e) => lqiColor(e.data("lqi")), width: (e) => (e.data("parent") ? 2.2 : 1), "line-style": (e) => (e.data("parent") ? "solid" : "dashed"), opacity: 0.85 } },
+      { selector: 'edge[kind="zigbee-assumed"]', style: { "line-color": "#c9a227", "line-style": "dotted", opacity: 0.5 } },
+      { selector: 'edge[kind="zigbee-bridge"]', style: { "line-color": "#ff9e2c", width: 2.5 } },
     ],
   });
   cy.on("tap", "node", (e) => selectNode(e.target.id()));
@@ -123,7 +134,8 @@ function renderLegend() {
     types.map(([, t]) => `<span><i style="background:${t.color}"></i>${t.label}</span>`).join("") +
     `<span style="width:100%"></span>Ring = risk: ` +
     SEV.map((s, i) => `<span><i style="background:${RISK_COLOR[i]}"></i>${i === 0 ? "ok/info" : s}</span>`).join("") +
-    `<span>size = open ports · faded = offline</span>`;
+    `<span>size = open ports · faded = offline</span>` +
+    (used.has("zb-router") ? `<span style="width:100%"></span>Zigbee LQI: <span><i style="background:#46c98b"></i>≥120</span><span><i style="background:#9bd45a"></i>60+</span><span><i style="background:#f5c542"></i>30+</span><span><i style="background:#ff4d6d"></i>&lt;30</span><span>solid = parent link, dashed = neighbor</span>` : "");
 }
 
 function runLayout(fit = true, animate = true) {
@@ -135,9 +147,32 @@ function runLayout(fit = true, animate = true) {
     concentric: (n) => (n.id() === "internet" ? 10 : n.data("type") === "router" ? 9 : n.data("group") === "infra" ? 8 : 5 - (n.data("risk") || 0)),
     levelWidth: () => 1, minNodeSpacing: 20,
   });
-  const l = cy.layout(opts);
-  l.on("layoutstop", savePositions);
-  l.run();
+  const zbNodes = cy.nodes('[group="zigbee"]');
+  if (name === "cose" || zbNodes.length === 0) {
+    const l = cy.layout(opts);
+    l.on("layoutstop", savePositions);
+    l.run();
+    return;
+  }
+  // IP topology first, then the Zigbee mesh as rings (coordinator → routers → end devices) underneath
+  const ipEles = cy.elements().not(zbNodes).not(zbNodes.connectedEdges());
+  const main = ipEles.layout({ ...opts, fit: false, animate: false });
+  main.on("layoutstop", () => {
+    const bb = ipEles.boundingBox();
+    const w = Math.max(bb.w, 900), h = Math.max(520, zbNodes.length * 14);
+    const coord = zbNodes.filter('[type="zb-coordinator"]');
+    const bridge = coord.incomers("node");
+    const cx = bridge.length ? bridge.position("x") : bb.x1 + bb.w / 2;
+    zbNodes.layout({
+      name: "concentric", animate: false, fit: false, minNodeSpacing: 60, spacingFactor: 1.4, startAngle: Math.PI / 2,
+      boundingBox: { x1: cx - w / 2, y1: bb.y2 + 80, w, h },
+      concentric: (n) => ({ "zb-coordinator": 3, "zb-router": 2 }[n.data("type")] || 1),
+      levelWidth: () => 1,
+    }).run();
+    savePositions();
+    if (fit) cy.animate({ fit: { padding: 40 } }, { duration: animate ? 400 : 0 });
+  });
+  main.run();
 }
 
 async function refreshGraph({ relayout = false } = {}) {
@@ -174,14 +209,14 @@ async function refreshGraph({ relayout = false } = {}) {
 }
 
 function applyFilters() {
-  const showDown = $("#show-down").checked;
-  cy.nodes().forEach((n) => n.style("display", !showDown && n.data("status") === "down" ? "none" : "element"));
+  const showDown = $("#show-down").checked, showZb = $("#show-zigbee").checked;
+  cy.nodes().forEach((n) => n.style("display", (!showDown && n.data("status") === "down") || (!showZb && n.data("group") === "zigbee") ? "none" : "element"));
   const q = $("#search").value.trim().toLowerCase();
   cy.nodes().removeClass("match");
   if (q) {
     cy.nodes().forEach((n) => {
       const d = n.data();
-      const hay = [d.label, d.ip, d.vendor, d.type, (d.tags || []).join(" "), (d.ports || []).join(" "), d.image].join(" ").toLowerCase();
+      const hay = [d.label, d.ip, d.vendor, d.model, d.ieee, d.type, (d.tags || []).join(" "), (d.ports || []).join(" "), d.image].join(" ").toLowerCase();
       if (hay.includes(q)) n.addClass("match");
     });
   }
@@ -220,6 +255,7 @@ async function selectNode(id) {
   const n = cy.getElementById(id);
   const d = n.data();
   if (id.startsWith("host:")) return renderHost(d.ip);
+  if (d.group === "zigbee") { try { state.zbFindings = (await api("/api/findings")).findings; } catch {} }
   const box = $("#tab-details");
   const rows = Object.entries(d).filter(([k, v]) => !["id", "group", "label"].includes(k) && v !== "" && v != null);
   box.innerHTML = `<h2>${esc(d.label).replace(/\n/g, " · ")}</h2><p class="muted">${esc((TYPES[d.type] || {}).label || d.type)}</p>
@@ -227,6 +263,8 @@ async function selectNode(id) {
     ${d.type === "internet" ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"traceroute","targets":["1.1.1.1"]}'>Trace path to 1.1.1.1</button></div>` : ""}
     ${d.type === "segment" ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"discover","subnet":"${esc(d.label.split("\n")[1])}"}'>Re-discover segment</button><button data-act='{"kind":"broadcast"}'>Broadcast discovery</button></div>` : ""}
     ${d.type === "docker-net" || d.type === "container" ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"docker"}'>Refresh Docker inventory</button></div>` : ""}
+    ${d.group === "zigbee" ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"zigbee"}'>Refresh mesh + network map</button><button data-act='{"kind":"zigbee","profile":"nomap"}'>Refresh device states only</button></div>
+      ${(state.zbFindings || []).filter((f) => f.zb && f.zb === d.ieee).map((f) => findingHtml(f, false)).join("")}` : ""}
     ${d.type === "hop" && d.ip ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"ports","targets":["${esc(d.ip)}"],"profile":"quick"}'>Quick port scan</button></div>` : ""}`;
   bindActs(box);
 }
@@ -245,7 +283,7 @@ function portRows(ports) {
 }
 
 function findingHtml(f, withIgnore) {
-  return `<div class="finding ${f.severity}" data-ip="${esc(f.ip || "")}">
+  return `<div class="finding ${f.severity}" data-ip="${esc(f.ip || "")}" data-zb="${esc(f.zb || "")}">
     <div class="row"><span class="chip sev-${f.severity}">${f.severity}</span><span class="t">${esc(f.title)}</span>
     <span class="grow"></span>${withIgnore ? `<button class="small" data-ignore="${esc(f.id)}" title="Accept risk / hide">ignore</button>` : f.ip ? `<span class="muted">${esc(f.ip)}</span>` : ""}</div>
     <div class="d">${esc(f.detail)}</div></div>`;
@@ -356,7 +394,10 @@ async function renderFindings() {
     <p class="muted">Categories: ${Object.entries(byCat).map(([k, v]) => `${esc(k)} (${v.length})`).join(" · ")}</p>
     ${fs.map((f) => findingHtml(f, false)).join("") || '<p class="muted">No findings. Run port/service scans to analyze exposure.</p>'}`;
   $("#show-info").onchange = (e) => { box.dataset.info = e.target.checked ? "1" : "0"; renderFindings(); };
-  $$(".finding", box).forEach((el) => (el.onclick = () => { if (el.dataset.ip) selectNode(`host:${el.dataset.ip}`); }));
+  $$(".finding", box).forEach((el) => (el.onclick = () => {
+    if (el.dataset.zb) selectNode(`zb:${el.dataset.zb}`);
+    else if (el.dataset.ip) selectNode(`host:${el.dataset.ip}`);
+  }));
 }
 
 async function renderActivity() {
@@ -440,6 +481,8 @@ async function boot() {
   $("#btn-relayout").onclick = () => { try { localStorage.removeItem(POS_KEY); } catch {} runLayout(true); };
   $("#layout").onchange = () => runLayout(true);
   $("#show-down").onchange = applyFilters;
+  $("#show-zigbee").onchange = applyFilters;
+  $("#btn-zigbee-settings").onclick = openZigbeeSettings;
   $("#search").oninput = applyFilters;
   $("#search").onkeydown = (e) => { if (e.key === "Enter") { const m = cy.nodes(".match"); if (m.length) selectNode(m[0].id()); } };
   $$(".tabs button").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
@@ -455,4 +498,21 @@ async function boot() {
   if (fr) fr.onclick = () => startScan({ kind: "discover", subnet: $("#subnet").value.trim() });
   pollJobs();
 }
+async function openZigbeeSettings() {
+  const cfg = await api("/api/config/zigbee");
+  const dlg = $("#zb-dialog");
+  $("#zb-url").value = cfg.url || "";
+  $("#zb-token").value = "";
+  $("#zb-token").placeholder = cfg.has_token ? "(token saved — leave blank to keep)" : "frontend.auth_token (optional)";
+  dlg.showModal();
+}
+$("#zb-cancel").onclick = () => $("#zb-dialog").close();
+$("#zb-save").onclick = async () => {
+  const token = $("#zb-token").value.trim();
+  try {
+    await api("/api/config/zigbee", { method: "PUT", body: { url: $("#zb-url").value.trim(), ...(token ? { token } : {}) } });
+    $("#zb-dialog").close();
+    startScan({ kind: "zigbee" });
+  } catch (e) { alert(e.message); }
+};
 boot();

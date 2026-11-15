@@ -232,6 +232,90 @@ def network_findings(data: dict) -> list[dict]:
             if any(int(p) in RISKY_PORTS for p in exposed):
                 out.append(_f("high", f"Container {c['name']} publishes risky port to all interfaces",
                               ports, None, None, "exposure", f"docker:{c['name']}"))
+    out += zigbee_findings(meta)
+    return out
+
+
+def zigbee_findings(meta: dict) -> list[dict]:
+    zb = meta.get("zigbee")
+    if not zb:
+        return []
+    out = []
+    ip = zb.get("host_ip")
+
+    def zf(sev, title, detail, d=None, cat="zigbee"):
+        f = _f(sev, title, detail, None, None, cat,
+               f"zb:{d['ieee'] if d else 'mesh'}:{title}")
+        f["zb"] = d["ieee"] if d else None
+        return f
+
+    if not zb.get("authenticated"):
+        out.append({**_f("high", "Zigbee2MQTT frontend has no auth token",
+                         f"{zb.get('url')} accepts unauthenticated WebSocket control: anyone reaching it can "
+                         "switch devices, permit joins or remove devices. Set frontend.auth_token in "
+                         "configuration.yaml and make sure the port is not forwarded on the router.",
+                         ip, None, "auth", "zb:noauth"), "zb": None})
+    if zb.get("permit_join"):
+        out.append(zf("medium", "Zigbee permit_join is enabled", "Any nearby device can join the mesh. "
+                      "Disable it when not pairing."))
+    devs = [d for d in zb.get("devices", []) if d["type"] != "Coordinator"]
+    routers = [d for d in devs if d["type"] == "Router"]
+    if devs and len(routers) < 2:
+        out.append(zf("medium", "Zigbee mesh has fewer than 2 routers",
+                      "Everything depends on the coordinator; add mains-powered router devices."))
+    links = zb.get("links") or []
+    by_ieee = {d["ieee"]: d for d in zb.get("devices", [])}
+    # neighbors per device from the mesh map
+    neigh: dict[str, list] = {}
+    for l in links:
+        neigh.setdefault(l["a"], []).append((l["b"], l.get("lqi") or 0, l.get("parent")))
+        neigh.setdefault(l["b"], []).append((l["a"], l.get("lqi") or 0, l.get("parent")))
+    for d in devs:
+        lqi = d.get("lqi")
+        best_map = max((x[1] for x in neigh.get(d["ieee"], [])), default=None)
+        vals = [v for v in (best_map, lqi) if v is not None]
+        sig = max(vals) if vals else None
+        if d.get("availability") == "offline":
+            sig = None  # stale numbers for offline devices; reported as offline below
+        if sig is not None and sig < 30:
+            out.append(zf("medium", "Very weak Zigbee link", f"{d['name']}: best LQI {sig}. Expect drops; "
+                          "add a router nearby.", d))
+        elif sig is not None and sig < 60:
+            out.append(zf("low", "Weak Zigbee link", f"{d['name']}: best LQI {sig}.", d))
+        b = d.get("battery")
+        if isinstance(b, (int, float)):
+            if b <= 10:
+                out.append(zf("medium", "Zigbee battery critical", f"{d['name']}: {b}%", d))
+            elif b <= 25:
+                out.append(zf("low", "Zigbee battery low", f"{d['name']}: {b}%", d))
+        if d.get("availability") == "offline":
+            out.append(zf("medium", "Zigbee device offline", f"{d['name']} ({d.get('model')})", d, "availability"))
+        if d.get("interviewed") is False:
+            out.append(zf("low", "Zigbee interview incomplete", f"{d['name']} may not expose all features.", d))
+        if d.get("map_failed"):
+            out.append(zf("info", "Router did not return its neighbor table",
+                          f"{d['name']}: LQI request failed. Many Tuya routers don't support Mgmt_Lqi_req, "
+                          "so its links are missing from the map (only its own LQI is known).", d, "coverage"))
+        if links and d["type"] == "EndDevice" and d["ieee"] not in neigh:
+            out.append(zf("info", "End device missing from mesh map",
+                          f"{d['name']}: sleepy devices may not appear until they wake.", d))
+        if d["type"] == "EndDevice" and (d.get("power") or "").lower().startswith("mains"):
+            out.append(zf("info", "Mains-powered device joined as end device",
+                          f"{d['name']} does not route traffic; it won't strengthen the mesh.", d))
+    # routers carrying many children = single points of failure
+    if links:
+        children: dict[str, list[str]] = {}
+        for l in links:
+            for parent, child in ((l["a"], l["b"]), (l["b"], l["a"])):
+                p, c = by_ieee.get(parent), by_ieee.get(child)
+                if p and c and l.get("parent") and p["type"] == "Router" and c["type"] == "EndDevice":
+                    children.setdefault(parent, []).append(c["name"])
+        for parent, kids in children.items():
+            kids = sorted(set(kids))
+            if len(kids) >= 3:
+                out.append(zf("info", "Zigbee router is parent for many end devices",
+                              f"{by_ieee[parent]['name']} → {', '.join(kids)}. Unplugging it orphans them.",
+                              by_ieee[parent], "availability"))
     return out
 
 

@@ -27,6 +27,8 @@
         <button data-scan='{"kind":"scripts","targets":["@up"],"script_set":"auth"}'>Weak-auth checks: all</button>
         <button data-scan='{"kind":"docker"}'>Docker inventory (this host)</button>
         <button data-scan='{"kind":"tailscale"}'>Tailscale peers</button>
+        <button data-scan='{"kind":"zigbee"}'>Zigbee mesh + network map</button>
+        <button id="btn-zigbee-settings">Zigbee2MQTT settings…</button>
         <hr>
         <button id="btn-add-host">Add host manually…</button>
         <a href="/api/report.md" target="_blank">Open Markdown report</a>
@@ -45,6 +47,7 @@
     </select>
     <button id="btn-relayout" title="Re-run layout and forget saved positions">↻</button>
     <label class="chk"><input type="checkbox" id="show-down" checked> offline</label>
+    <label class="chk"><input type="checkbox" id="show-zigbee" checked> zigbee</label>
   </div>
   <div id="summary" class="group"></div>
 </header>
@@ -67,6 +70,15 @@
 <dialog id="log-dialog">
   <div class="dlg-head"><b id="log-title"></b><span class="grow"></span><button id="log-cancel">Cancel job</button><button id="log-close">Close</button></div>
   <pre id="log-body"></pre>
+</dialog>
+<dialog id="zb-dialog">
+  <div class="dlg-head"><b>Zigbee2MQTT connection</b></div>
+  <div class="form" style="padding:12px">
+    <label>URL</label><input id="zb-url" placeholder="https://host:8080/">
+    <label>Token</label><input id="zb-token" type="password" autocomplete="off">
+    <span></span><p class="muted" style="margin:0">netmap connects to the frontend WebSocket (<code>/api</code>) and reads devices, LQI, battery and the raw network map. The token is stored in <code>data/inventory.json</code> and masked in exports.</p>
+    <span></span><div class="actions"><button class="primary" id="zb-save">Save &amp; scan</button><button id="zb-cancel">Cancel</button></div>
+  </div>
 </dialog>
 <script src="/static/app.js"></script>
 </body>

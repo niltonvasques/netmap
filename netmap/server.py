@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import scanners
+from . import scanners, zigbee
 from .analysis import SEV_ORDER, analyze, guess_type
 from .jobs import jobs
 from .store import USER_FIELDS, now, store
@@ -150,6 +150,45 @@ def build_graph() -> dict:
                      status="up" if p.get("online") else "down", os=p.get("os"),
                      routes=p.get("subnet_routes"))
             add_edge("tailnet", pid, "vpn")
+
+    # zigbee mesh (Zigbee2MQTT)
+    zb = meta.get("zigbee")
+    if zb and zb.get("devices"):
+        coord = next((d for d in zb["devices"] if d["type"] == "Coordinator"), None)
+        coord_id = f"zb:{coord['ieee']}" if coord else "zb:coordinator"
+        c = zb.get("coordinator") or {}
+        add_node(coord_id, label=f"Zigbee coordinator\n{c.get('type', '')} ch{zb.get('channel') or '?'}",
+                 type="zb-coordinator", group="zigbee", version=zb.get("version"), ieee=(coord or {}).get("ieee"),
+                 url=zb.get("url"), permit_join=zb.get("permit_join"), pan_id=zb.get("pan_id"))
+        bridge_host = f"host:{zb.get('host_ip')}"
+        add_edge(bridge_host if bridge_host in node_ids else "internet", coord_id, "zigbee-bridge", "Z2M")
+        risk_by_ieee = {}
+        for f in an["findings"]:
+            if f.get("zb"):
+                risk_by_ieee[f["zb"]] = max(risk_by_ieee.get(f["zb"], 0), SEV_ORDER[f["severity"]])
+        for d in zb["devices"]:
+            if d["type"] == "Coordinator":
+                continue
+            status = "down" if d.get("availability") == "offline" or d.get("disabled") else "up"
+            add_node(f"zb:{d['ieee']}", label=d["name"].removeprefix("MQTT ").strip(),
+                     type="zb-router" if d["type"] == "Router" else "zb-end", group="zigbee", status=status,
+                     risk=risk_by_ieee.get(d["ieee"], 0), lqi=d.get("lqi"), battery=d.get("battery"),
+                     vendor=d.get("vendor") or "", model=d.get("model") or "", power=d.get("power"),
+                     description=d.get("description"), ieee=d["ieee"], nwk=d.get("nwk"),
+                     last_seen=d.get("last_seen"), availability=d.get("availability"))
+        linked = set()
+        for l in zb.get("links") or []:
+            a = coord_id if coord and l["a"] == coord["ieee"] else f"zb:{l['a']}"
+            b = coord_id if coord and l["b"] == coord["ieee"] else f"zb:{l['b']}"
+            if a in node_ids and b in node_ids:
+                edges.append({"data": {"id": f"{a}<->{b}", "source": a, "target": b, "kind": "zigbee",
+                                       "label": str(l.get("lqi") if l.get("lqi") is not None else ""),
+                                       "lqi": l.get("lqi") or 0, "parent": bool(l.get("parent"))}})
+                linked.update((a, b))
+        for d in zb["devices"]:
+            nid = f"zb:{d['ieee']}"
+            if nid in node_ids and nid not in linked and d["type"] != "Coordinator":
+                add_edge(coord_id, nid, "zigbee-assumed", "")
 
     # manual links
     for l in data.get("links", []):
@@ -318,6 +357,9 @@ def api_scan(req: ScanRequest):
             job = jobs.submit(k, "Broadcast discovery (mDNS/UPnP/WSD)", scanners.broadcast_discovery)
         elif k == "docker":
             job = jobs.submit(k, "Docker inventory", scanners.docker_inventory)
+        elif k == "zigbee":
+            job = jobs.submit(k, "Zigbee2MQTT mesh" + ("" if req.profile == "nomap" else " + network map"),
+                              lambda j: zigbee.zigbee_scan(j, networkmap=req.profile != "nomap"))
         elif k == "tailscale":
             job = jobs.submit(k, "Tailscale inventory", scanners.tailscale_inventory)
         else:
@@ -353,9 +395,36 @@ def api_cancel(jid: str):
     return {"ok": True}
 
 
+class ZigbeeConfig(BaseModel):
+    url: str
+    token: str | None = None
+
+
+@app.get("/api/config/zigbee")
+def api_get_zb():
+    cfg = store.meta("zigbee_config") or {}
+    return {"url": cfg.get("url", ""), "has_token": bool(cfg.get("token"))}
+
+
+@app.put("/api/config/zigbee")
+def api_put_zb(cfg: ZigbeeConfig):
+    try:
+        zigbee.ws_url(cfg.url, None)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    old = store.meta("zigbee_config") or {}
+    token = cfg.token if cfg.token is not None else old.get("token")
+    store.set_meta("zigbee_config", {"url": cfg.url.strip(), "token": token or None})
+    store.save()
+    return api_get_zb()
+
+
 @app.get("/api/export.json")
 def api_export():
-    return JSONResponse(store.snapshot(), headers={"Content-Disposition": "attachment; filename=netmap.json"})
+    snap = store.snapshot()
+    if (snap["meta"].get("zigbee_config") or {}).get("token"):
+        snap["meta"]["zigbee_config"]["token"] = "***"
+    return JSONResponse(snap, headers={"Content-Disposition": "attachment; filename=netmap.json"})
 
 
 @app.get("/api/report.md", response_class=PlainTextResponse)
@@ -385,6 +454,14 @@ def api_report():
                           sorted((h.get("ports") or {}).values(), key=lambda p: p["port"]) if p.get("state") == "open")
         L.append(f"| {ip} | {name} | {guess_type(h, gw)} | {h.get('mac') or ''} {h.get('vendor') or ''} | "
                  f"{ports} | {h.get('status')} | {ts(h.get('last_seen'))} |")
+    zb = data["meta"].get("zigbee")
+    if zb:
+        L += ["", f"## Zigbee mesh ({zb.get('version')}, channel {zb.get('channel')})", "",
+              "| Name | Role | Vendor / model | Power | LQI | Battery | Availability |", "|---|---|---|---|---|---|---|"]
+        for d in sorted(zb["devices"], key=lambda d: (d["type"] != "Coordinator", d["type"], d["name"])):
+            L.append(f"| {d['name']} | {d['type']} | {d.get('vendor') or ''} {d.get('model') or ''} | "
+                     f"{d.get('power') or ''} | {d.get('lqi') if d.get('lqi') is not None else ''} | "
+                     f"{d.get('battery') if d.get('battery') is not None else ''} | {d.get('availability') or ''} |")
     for ip in sorted(data["hosts"], key=key):
         h = data["hosts"][ip]
         if h.get("notes"):
