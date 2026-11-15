@@ -116,7 +116,10 @@ function initCy() {
       { selector: 'edge[kind="docker"]', style: { "line-color": "#2496ed", "line-style": "dotted" } },
       { selector: 'edge[kind="vpn"]', style: { "line-color": "#7d5fff", "line-style": "dashed" } },
       { selector: 'edge[kind="manual"]', style: { "line-color": "#e3b341", width: 2 } },
-      { selector: 'edge[kind="zigbee"]', style: { "line-color": (e) => lqiColor(e.data("lqi")), width: (e) => (e.data("parent") ? 2.2 : 1), "line-style": (e) => (e.data("parent") ? "solid" : "dashed"), opacity: 0.85 } },
+      { selector: 'edge[kind="zigbee"]', style: { "line-color": (e) => lqiColor(e.data("lqi")), width: 1, "line-style": "dashed", opacity: 0.55, label: "", "curve-style": "straight" } },
+      { selector: 'edge[kind="zigbee"].zb-backbone', style: { width: 2.4, "line-style": "solid", opacity: 0.9 } },
+      { selector: 'edge[kind="zigbee"].zb-hidden', style: { display: "none" } },
+      { selector: 'edge[kind="zigbee"].lbl', style: { display: "element", label: "data(label)", "font-size": 8, color: "#fff", "text-background-color": "#000", "text-background-opacity": 0.6, "text-background-padding": 1, opacity: 1 } },
       { selector: 'edge[kind="zigbee-assumed"]', style: { "line-color": "#c9a227", "line-style": "dotted", opacity: 0.5 } },
       { selector: 'edge[kind="zigbee-bridge"]', style: { "line-color": "#ff9e2c", width: 2.5 } },
     ],
@@ -135,7 +138,7 @@ function renderLegend() {
     `<span style="width:100%"></span>Ring = risk: ` +
     SEV.map((s, i) => `<span><i style="background:${RISK_COLOR[i]}"></i>${i === 0 ? "ok/info" : s}</span>`).join("") +
     `<span>size = open ports · faded = offline</span>` +
-    (used.has("zb-router") ? `<span style="width:100%"></span>Zigbee LQI: <span><i style="background:#46c98b"></i>≥120</span><span><i style="background:#9bd45a"></i>60+</span><span><i style="background:#f5c542"></i>30+</span><span><i style="background:#ff4d6d"></i>&lt;30</span><span>solid = parent link, dashed = neighbor</span>` : "");
+    (used.has("zb-router") ? `<span style="width:100%"></span>Zigbee LQI: <span><i style="background:#46c98b"></i>≥120</span><span><i style="background:#9bd45a"></i>60+</span><span><i style="background:#f5c542"></i>30+</span><span><i style="background:#ff4d6d"></i>&lt;30</span><span>solid = strongest-path backbone, dashed = other neighbors (click a device or tick "all links")</span>` : "");
 }
 
 function runLayout(fit = true, animate = true) {
@@ -158,21 +161,77 @@ function runLayout(fit = true, animate = true) {
   const ipEles = cy.elements().not(zbNodes).not(zbNodes.connectedEdges());
   const main = ipEles.layout({ ...opts, fit: false, animate: false });
   main.on("layoutstop", () => {
-    const bb = ipEles.boundingBox();
-    const w = Math.max(bb.w, 900), h = Math.max(520, zbNodes.length * 14);
-    const coord = zbNodes.filter('[type="zb-coordinator"]');
-    const bridge = coord.incomers("node");
-    const cx = bridge.length ? bridge.position("x") : bb.x1 + bb.w / 2;
-    zbNodes.layout({
-      name: "concentric", animate: false, fit: false, minNodeSpacing: 60, spacingFactor: 1.4, startAngle: Math.PI / 2,
-      boundingBox: { x1: cx - w / 2, y1: bb.y2 + 80, w, h },
-      concentric: (n) => ({ "zb-coordinator": 3, "zb-router": 2 }[n.data("type")] || 1),
-      levelWidth: () => 1,
-    }).run();
-    savePositions();
+    layoutZigbee();
     if (fit) cy.animate({ fit: { padding: 40 } }, { duration: animate ? 400 : 0 });
   });
   main.run();
+}
+
+// ---- Zigbee mesh: backbone = maximum spanning tree over LQI, laid out as a radial tree
+function markZigbeeBackbone() {
+  const edges = cy.edges('[kind="zigbee"]').sort((a, b) => (b.data("lqi") || 0) - (a.data("lqi") || 0));
+  const parent = {};
+  const find = (x) => (parent[x] === undefined || parent[x] === x ? (parent[x] = x) : (parent[x] = find(parent[x])));
+  edges.removeClass("zb-backbone");
+  edges.forEach((e) => {
+    const a = find(e.source().id()), b = find(e.target().id());
+    if (a !== b) { parent[a] = b; e.addClass("zb-backbone"); }
+  });
+  const showAll = $("#show-zb-all")?.checked;
+  edges.forEach((e) => e.toggleClass("zb-hidden", !showAll && !e.hasClass("zb-backbone")));
+  return cy.edges(".zb-backbone").map((e) => e.id()).sort().join("|") + "#" + cy.nodes('[group="zigbee"]').map((n) => n.id()).sort().join("|");
+}
+
+function layoutZigbee() {
+  const zbNodes = cy.nodes('[group="zigbee"]');
+  if (!zbNodes.length) return;
+  const coord = zbNodes.filter('[type="zb-coordinator"]')[0] || zbNodes[0];
+  // adjacency over backbone (+ "assumed" links for devices missing from the map)
+  const adj = {};
+  cy.edges('[kind="zigbee"].zb-backbone, [kind="zigbee-assumed"]').forEach((e) => {
+    const a = e.source().id(), b = e.target().id();
+    (adj[a] ||= []).push(b); (adj[b] ||= []).push(a);
+  });
+  const children = {}, depth = { [coord.id()]: 0 }, order = [coord.id()];
+  for (let i = 0; i < order.length; i++) {
+    const u = order[i];
+    // routers first so end devices hang at the edge of their parent's sector
+    const next = (adj[u] || []).filter((v) => depth[v] === undefined)
+      .sort((x, y) => (cy.getElementById(x).data("type") === "zb-router" ? 0 : 1) - (cy.getElementById(y).data("type") === "zb-router" ? 0 : 1));
+    children[u] = next;
+    next.forEach((v) => { depth[v] = depth[u] + 1; order.push(v); });
+  }
+  const orphans = zbNodes.filter((n) => depth[n.id()] === undefined).map((n) => n.id());
+  const maxDepth = Math.max(1, ...Object.values(depth)) + (orphans.length ? 1 : 0);
+  orphans.forEach((o) => { depth[o] = maxDepth; children[coord.id()].push(o); children[o] = []; });
+  const leaves = {};
+  const countLeaves = (u) => (leaves[u] = (children[u] || []).length ? children[u].reduce((s, c) => s + countLeaves(c), 0) : 1);
+  countLeaves(coord.id());
+  const ring = Math.max(170, (leaves[coord.id()] * 95) / (2 * Math.PI * maxDepth));
+  const R = ring * maxDepth;
+  const ipNodes = cy.nodes().not(zbNodes);
+  const bb = ipNodes.length ? ipNodes.boundingBox() : { x1: 0, y2: 0, w: 0 };
+  const bridge = coord.incomers("node").not(zbNodes);
+  const cx = bridge.length ? bridge.position("x") : bb.x1 + bb.w / 2;
+  const cyy = bb.y2 + 140 + R;
+  const pos = {};
+  const place = (u, a0, a1) => {
+    const a = (a0 + a1) / 2, r = depth[u] * ring;
+    pos[u] = { x: cx + r * Math.cos(a), y: cyy + r * Math.sin(a) };
+    let cur = a0;
+    for (const c of children[u] || []) {
+      const span = ((a1 - a0) * leaves[c]) / leaves[u];
+      place(c, cur, cur + span);
+      cur += span;
+    }
+  };
+  place(coord.id(), -Math.PI / 2, (3 * Math.PI) / 2);
+  pos[coord.id()] = { x: cx, y: cyy };
+  // shift the mesh so its top edge sits just below the IP topology
+  const minY = Math.min(...Object.values(pos).map((p) => p.y));
+  const dy = bb.y2 + 140 - minY;
+  zbNodes.forEach((n) => { const p = pos[n.id()]; if (p) n.position({ x: p.x, y: p.y + dy }); });
+  savePositions();
 }
 
 async function refreshGraph({ relayout = false } = {}) {
@@ -198,6 +257,11 @@ async function refreshGraph({ relayout = false } = {}) {
       else cy.add({ group: "edges", data: e.data });
     }
     applyFilters();
+    const sig = markZigbeeBackbone();
+    let oldSig = null;
+    try { oldSig = localStorage.getItem("netmap.zbsig"); localStorage.setItem("netmap.zbsig", sig); } catch {}
+    const zbChanged = sig !== oldSig && cy.nodes('[group="zigbee"]').length > 0;
+    if (zbChanged && !relayout && newNodes < cy.nodes().length) setTimeout(layoutZigbee, 0);
     if (relayout || newNodes > 0) {
       const all = newNodes === cy.nodes().length;
       setTimeout(() => runLayout(relayout || all, !all), 0);
@@ -233,12 +297,14 @@ function focusNode(id) {
   const n = cy.getElementById(id);
   if (!n.length) return;
   cy.elements().addClass("faded");
+  cy.edges(".lbl").removeClass("lbl");
   n.closedNeighborhood().removeClass("faded");
+  n.connectedEdges('[kind="zigbee"]').addClass("lbl");
   cy.animate({ center: { eles: n }, zoom: Math.max(cy.zoom(), 1.1) }, { duration: 400 });
   cy.$(":selected").unselect();
   n.select();
 }
-function clearFocus() { cy.elements().removeClass("faded"); }
+function clearFocus() { cy.elements().removeClass("faded"); cy.edges(".lbl").removeClass("lbl"); }
 
 // ------------------------------------------------------------------ details panel
 function switchTab(t) {
@@ -482,6 +548,7 @@ async function boot() {
   $("#layout").onchange = () => runLayout(true);
   $("#show-down").onchange = applyFilters;
   $("#show-zigbee").onchange = applyFilters;
+  $("#show-zb-all").onchange = markZigbeeBackbone;
   $("#btn-zigbee-settings").onclick = openZigbeeSettings;
   $("#search").oninput = applyFilters;
   $("#search").onkeydown = (e) => { if (e.key === "Enter") { const m = cy.nodes(".match"); if (m.length) selectNode(m[0].id()); } };

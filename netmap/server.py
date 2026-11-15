@@ -21,6 +21,14 @@ STATIC = Path(__file__).parent / "static"
 app = FastAPI(title="netmap")
 
 
+@app.middleware("http")
+async def no_cache_ui(request, call_next):
+    resp = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
 # ---------------------------------------------------------------- graph building
 def _host_label(h: dict) -> str:
     name = h.get("label") or (h.get("hostnames") or [None])[0]
