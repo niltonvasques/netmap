@@ -29,6 +29,8 @@
         <button data-scan='{"kind":"tailscale"}'>Tailscale peers</button>
         <button data-scan='{"kind":"zigbee"}'>Zigbee mesh + network map</button>
         <button id="btn-zigbee-settings">Zigbee2MQTT settings…</button>
+        <button data-scan='{"kind":"tuya"}'>Tuya gateways + sub-devices</button>
+        <button id="btn-tuya-settings">Tuya Cloud settings…</button>
         <hr>
         <button id="btn-add-host">Add host manually…</button>
         <a href="/api/report.md" target="_blank">Open Markdown report</a>
@@ -79,6 +81,17 @@
     <label>Token</label><input id="zb-token" type="password" autocomplete="off">
     <span></span><p class="muted" style="margin:0">netmap connects to the frontend WebSocket (<code>/api</code>) and reads devices, LQI, battery and the raw network map. The token is stored in <code>data/inventory.json</code> and masked in exports.</p>
     <span></span><div class="actions"><button class="primary" id="zb-save">Save &amp; scan</button><button id="zb-cancel">Cancel</button></div>
+  </div>
+</dialog>
+<dialog id="tu-dialog">
+  <div class="dlg-head"><b>Tuya Cloud (read-only)</b></div>
+  <div class="form" style="padding:12px">
+    <label>Region</label><select id="tu-region"></select>
+    <label>Access ID</label><input id="tu-id" autocomplete="off">
+    <label>Secret</label><input id="tu-secret" type="password" autocomplete="off">
+    <label>Gateway IP</label><input id="tu-gw" placeholder="LAN IP of the Tuya gateway, e.g. 10.75.0.146">
+    <span></span><p class="muted" style="margin:0">From your platform.tuya.com Cloud project (Overview → Access ID / Secret) with your Smart Life/Tuya app account linked under Devices → Link App Account. Region must match the project's data center. Only GET endpoints are used; the secret is stored in <code>data/inventory.json</code> and masked in exports.</p>
+    <span></span><div class="actions"><button class="primary" id="tu-save">Save &amp; scan</button><button id="tu-cancel">Cancel</button></div>
   </div>
 </dialog>
 <script src="/static/app.js"></script>

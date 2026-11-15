@@ -52,6 +52,8 @@ const TYPES = {
   "zb-coordinator": { shape: "star", color: "#ff9e2c", label: "Zigbee coordinator" },
   "zb-router": { shape: "triangle", color: "#f0b429", label: "Zigbee router" },
   "zb-end": { shape: "ellipse", color: "#c9a227", label: "Zigbee end device" },
+  "tuya-sub": { shape: "round-diamond", color: "#ff6a3d", label: "Tuya device (cloud)" },
+  "tuya-cloud": { shape: "round-rectangle", color: "#c4512d", label: "Tuya Cloud" },
 };
 const lqiColor = (q) => (q >= 120 ? "#46c98b" : q >= 60 ? "#9bd45a" : q >= 30 ? "#f5c542" : "#ff4d6d");
 const USER_TYPES = ["", "router", "network", "server", "vm", "nas", "workstation", "mobile", "iot", "camera", "printer", "media", "unknown"];
@@ -122,6 +124,8 @@ function initCy() {
       { selector: 'edge[kind="zigbee"].lbl', style: { display: "element", label: "data(label)", "font-size": 8, color: "#fff", "text-background-color": "#000", "text-background-opacity": 0.6, "text-background-padding": 1, opacity: 1 } },
       { selector: 'edge[kind="zigbee-assumed"]', style: { "line-color": "#c9a227", "line-style": "dotted", opacity: 0.5 } },
       { selector: 'edge[kind="zigbee-bridge"]', style: { "line-color": "#ff9e2c", width: 2.5 } },
+      { selector: 'edge[kind="tuya"]', style: { "line-color": "#ff6a3d", "line-style": "dotted", opacity: 0.6, "curve-style": "straight" } },
+      { selector: 'node[type="tuya-sub"]', style: { width: 16, height: 16, "font-size": 7, "border-width": (n) => (n.data("risk") ? 2 : 0), "border-color": (n) => RISK_COLOR[n.data("risk") || 0] } },
     ],
   });
   cy.on("tap", "node", (e) => selectNode(e.target.id()));
@@ -150,7 +154,7 @@ function runLayout(fit = true, animate = true) {
     concentric: (n) => (n.id() === "internet" ? 10 : n.data("type") === "router" ? 9 : n.data("group") === "infra" ? 8 : 5 - (n.data("risk") || 0)),
     levelWidth: () => 1, minNodeSpacing: 20,
   });
-  const zbNodes = cy.nodes('[group="zigbee"]');
+  const zbNodes = cy.nodes('[group="zigbee"], [type="tuya-sub"], #tuya-cloud');
   if (name === "cose" || zbNodes.length === 0) {
     const l = cy.layout(opts);
     l.on("layoutstop", savePositions);
@@ -162,6 +166,7 @@ function runLayout(fit = true, animate = true) {
   const main = ipEles.layout({ ...opts, fit: false, animate: false });
   main.on("layoutstop", () => {
     layoutZigbee();
+    layoutTuya();
     if (fit) cy.animate({ fit: { padding: 40 } }, { duration: animate ? 400 : 0 });
   });
   main.run();
@@ -179,7 +184,38 @@ function markZigbeeBackbone() {
   });
   const showAll = $("#show-zb-all")?.checked;
   edges.forEach((e) => e.toggleClass("zb-hidden", !showAll && !e.hasClass("zb-backbone")));
-  return cy.edges(".zb-backbone").map((e) => e.id()).sort().join("|") + "#" + cy.nodes('[group="zigbee"]').map((n) => n.id()).sort().join("|");
+  return cy.edges(".zb-backbone").map((e) => e.id()).sort().join("|") + "#" + cy.nodes('[group="zigbee"], [type="tuya-sub"]').map((n) => n.id()).sort().join("|");
+}
+
+function layoutTuya() {
+  const subs = cy.nodes('[type="tuya-sub"]');
+  const cloud = cy.getElementById("tuya-cloud");
+  if (!subs.length && !cloud.length) return;
+  const cluster = cloud.length ? cloud.union(cloud.successors("node")) : cy.collection();
+  // children of LAN hosts (e.g. the Zigbee lock under the Tuya gateway): small fan right under the host
+  const byHost = {};
+  subs.not(cluster).forEach((n) => { const p = n.incomers("node")[0]; if (p) (byHost[p.id()] ||= { p, kids: [] }).kids.push(n); });
+  Object.values(byHost).forEach(({ p, kids }) => {
+    kids.forEach((n, i) => n.position({ x: p.position("x") + (i - (kids.length - 1) / 2) * 60, y: p.position("y") + 75 + (i % 2) * 14 }));
+  });
+  if (cluster.length) {
+    // cloud-only devices: compact tree to the left of the Zigbee mesh, under the IP topology
+    const ip = cy.nodes().not(cluster).not(subs).not('[group="zigbee"]');
+    const ipBox = ip.boundingBox();
+    const zb = cy.nodes('[group="zigbee"]');
+    const leaves = cluster.filter((n) => n.outgoers("node").length === 0).length;
+    const w = Math.max(500, leaves * 85), h = 340;
+    const x2 = zb.length ? zb.boundingBox().x1 - 120 : ipBox.x1 + w;
+    cluster.union(cluster.edgesWith(cluster)).layout({
+      name: "breadthfirst", roots: cloud, directed: true, animate: false, fit: false, spacingFactor: 1,
+      avoidOverlap: true, boundingBox: { x1: 0, y1: 0, w, h },
+    }).run();
+    // breadthfirst doesn't honour boundingBox offsets reliably: translate the result into place
+    const cb = cluster.boundingBox();
+    const dx = x2 - cb.x2, dy = ipBox.y2 + 160 - cb.y1;
+    cluster.forEach((n) => n.position({ x: n.position("x") + dx, y: n.position("y") + dy }));
+  }
+  savePositions();
 }
 
 function layoutZigbee() {
@@ -260,8 +296,8 @@ async function refreshGraph({ relayout = false } = {}) {
     const sig = markZigbeeBackbone();
     let oldSig = null;
     try { oldSig = localStorage.getItem("netmap.zbsig"); localStorage.setItem("netmap.zbsig", sig); } catch {}
-    const zbChanged = sig !== oldSig && cy.nodes('[group="zigbee"]').length > 0;
-    if (zbChanged && !relayout && newNodes < cy.nodes().length) setTimeout(layoutZigbee, 0);
+    const zbChanged = sig !== oldSig && cy.nodes('[group="zigbee"], [type="tuya-sub"]').length > 0;
+    if (zbChanged && !relayout && newNodes < cy.nodes().length) setTimeout(() => { layoutZigbee(); layoutTuya(); }, 0);
     if (relayout || newNodes > 0) {
       const all = newNodes === cy.nodes().length;
       setTimeout(() => runLayout(relayout || all, !all), 0);
@@ -274,13 +310,13 @@ async function refreshGraph({ relayout = false } = {}) {
 
 function applyFilters() {
   const showDown = $("#show-down").checked, showZb = $("#show-zigbee").checked;
-  cy.nodes().forEach((n) => n.style("display", (!showDown && n.data("status") === "down") || (!showZb && n.data("group") === "zigbee") ? "none" : "element"));
+  cy.nodes().forEach((n) => n.style("display", (!showDown && n.data("status") === "down") || (!showZb && (n.data("group") === "zigbee" || n.data("type") === "tuya-sub")) ? "none" : "element"));
   const q = $("#search").value.trim().toLowerCase();
   cy.nodes().removeClass("match");
   if (q) {
     cy.nodes().forEach((n) => {
       const d = n.data();
-      const hay = [d.label, d.ip, d.vendor, d.model, d.ieee, d.type, (d.tags || []).join(" "), (d.ports || []).join(" "), d.image].join(" ").toLowerCase();
+      const hay = [d.label, d.ip, d.tuya_name, d.vendor, d.model, d.product, d.category, d.gateway, d.ieee, d.type, (d.tags || []).join(" "), (d.ports || []).join(" "), d.image].join(" ").toLowerCase();
       if (hay.includes(q)) n.addClass("match");
     });
   }
@@ -322,6 +358,20 @@ async function selectNode(id) {
   const d = n.data();
   if (id.startsWith("host:")) return renderHost(d.ip);
   if (d.group === "zigbee") { try { state.zbFindings = (await api("/api/findings")).findings; } catch {} }
+  if (d.tuya_id) {
+    let devs = [];
+    try { devs = await api("/api/tuya/devices"); } catch {}
+    const t = devs.find((x) => x.id === d.tuya_id);
+    if (t) {
+      const parent = devs.find((x) => x.id === t.parent);
+      const box = $("#tab-details");
+      box.innerHTML = `<h2>${esc(t.name)}</h2><p class="muted">${esc((TYPES[d.type] || {}).label || d.type)} · ${t.online ? "online" : "offline"}</p>
+        ${tuyaKv({ ...t, parent_name: parent?.name })}
+        <h3>Actions</h3><div class="actions"><button data-act='{"kind":"tuya"}'>Refresh from Tuya Cloud</button></div>`;
+      bindActs(box); bindSecrets(box);
+      return;
+    }
+  }
   const box = $("#tab-details");
   const rows = Object.entries(d).filter(([k, v]) => !["id", "group", "label"].includes(k) && v !== "" && v != null);
   box.innerHTML = `<h2>${esc(d.label).replace(/\n/g, " · ")}</h2><p class="muted">${esc((TYPES[d.type] || {}).label || d.type)}</p>
@@ -331,8 +381,42 @@ async function selectNode(id) {
     ${d.type === "docker-net" || d.type === "container" ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"docker"}'>Refresh Docker inventory</button></div>` : ""}
     ${d.group === "zigbee" ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"zigbee"}'>Refresh mesh + network map</button><button data-act='{"kind":"zigbee","profile":"nomap"}'>Refresh device states only</button></div>
       ${(state.zbFindings || []).filter((f) => f.zb && f.zb === d.ieee).map((f) => findingHtml(f, false)).join("")}` : ""}
+    ${d.group === "tuya" || d.type === "tuya-sub" ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"tuya"}'>Refresh from Tuya Cloud</button></div>` : ""}
     ${d.type === "hop" && d.ip ? `<h3>Actions</h3><div class="actions"><button data-act='{"kind":"ports","targets":["${esc(d.ip)}"],"profile":"quick"}'>Quick port scan</button></div>` : ""}`;
   bindActs(box);
+}
+
+function secretHtml(value) {
+  if (!value) return '<span class="muted">— (not provided by Tuya)</span>';
+  return `<span class="secret" data-secret="${esc(value)}"><code class="secret-val">••••••••••••••••</code>
+    <button class="small" data-reveal>show</button><button class="small" data-copy>copy</button></span>`;
+}
+function bindSecrets(root) {
+  $$(".secret", root).forEach((el) => {
+    const val = el.dataset.secret, code = $(".secret-val", el);
+    $("[data-reveal]", el).onclick = (e) => {
+      const shown = code.textContent === val;
+      code.textContent = shown ? "••••••••••••••••" : val;
+      e.target.textContent = shown ? "show" : "hide";
+    };
+    $("[data-copy]", el).onclick = async (e) => {
+      try { await navigator.clipboard.writeText(val); e.target.textContent = "copied"; }
+      catch { code.textContent = val; e.target.textContent = "select it"; }
+      setTimeout(() => (e.target.textContent = "copy"), 1500);
+    };
+  });
+}
+function tuyaKv(t) {
+  return `<div class="kv"><div>Name</div><div>${esc(t.name)}</div>
+    <div>Product</div><div>${esc(t.product || "")} <span class="muted">(${esc(t.category || "")})</span></div>
+    <div>Cloud status</div><div>${t.online ? "online" : "<b style='color:var(--crit)'>offline</b>"}</div>
+    <div>Device ID</div><div><code>${esc(t.id)}</code></div>
+    <div>Local key</div><div>${secretHtml(t.local_key)}</div>
+    ${t.uuid ? `<div>UUID</div><div><code>${esc(t.uuid)}</code></div>` : ""}
+    ${t.node_id ? `<div>Node ID</div><div><code>${esc(t.node_id)}</code></div>` : ""}
+    ${t.parent_name ? `<div>Parent</div><div>${esc(t.parent_name)}</div>` : ""}
+    ${t.children ? `<div>Children</div><div>${t.children} (shown on the map)</div>` : ""}
+    ${t.lan_ip ? `<div>LAN</div><div>${esc(t.lan_ip)}:6668</div>` : ""}</div>`;
 }
 
 function portRows(ports) {
@@ -358,6 +442,7 @@ function findingHtml(f, withIgnore) {
 async function renderHost(ip) {
   const box = $("#tab-details");
   let h;
+  try { state.tuyaDevices = await api("/api/tuya/devices"); } catch { state.tuyaDevices = []; }
   try { h = await api(`/api/hosts/${encodeURIComponent(ip)}`); } catch (e) { box.innerHTML = `<p>${esc(e.message)}</p>`; return; }
   const hostOptions = Object.values(state.graph.elements.nodes).filter((n) => n.data.group === "host" && n.data.ip !== ip)
     .map((n) => n.data).sort((a, b) => a.label.localeCompare(b.label));
@@ -381,6 +466,9 @@ async function renderHost(ip) {
     </div>
     <div class="actions" style="margin-top:6px"><input id="custom-ports" placeholder="custom ports e.g. 22,80,8000-8100" class="grow"><button id="btn-custom-ports">Scan</button></div>
 
+    ${h.tuya ? `<h3>Tuya</h3>${tuyaKv(h.tuya)}<div class="actions" style="margin-top:6px"><button data-act='{"kind":"tuya"}'>Refresh from Tuya Cloud</button></div>` : ""}
+    ${!h.tuya && (state.tuyaDevices || []).length ? `<h3>Tuya</h3><div class="actions"><select id="tuya-link" class="grow"><option value="">Link to a Tuya device…</option>${state.tuyaDevices.filter((d) => !d.lan_ip && !d.parent).sort((a, b) => a.name.localeCompare(b.name)).map((d) => `<option value="${esc(d.id)}">${esc(d.name)} — ${esc(d.product || d.category)}${d.online ? "" : " (offline)"}</option>`).join("")}</select><button id="btn-tuya-link">Link</button></div>` : ""}
+    ${h.tuya ? `<p class="muted" style="margin:4px 0 0"><a href="#" id="tuya-unlink">unlink Tuya device</a></p>` : ""}
     <h3>Weak points (${h.findings.length})</h3>
     ${h.findings.map((f) => findingHtml(f, true)).join("") || '<p class="muted">Nothing flagged.</p>'}
     ${h.ignored.length ? `<p class="muted">${h.ignored.length} ignored · <a href="#" id="unignore">restore</a></p>` : ""}
@@ -415,6 +503,20 @@ async function renderHost(ip) {
     <h3>Scan coverage</h3>
     <div class="kv">${Object.entries(h.scans || {}).map(([k, v]) => `<div>${esc(k)}</div><div>${ago(v)}</div>`).join("") || "<div>none</div><div></div>"}</div>`;
   bindActs(box);
+  bindSecrets(box);
+  const tl = $("#btn-tuya-link");
+  if (tl) tl.onclick = async () => {
+    const id = $("#tuya-link").value;
+    if (!id) return;
+    await api("/api/tuya/link", { method: "PUT", body: { device_id: id, ip } });
+    await refreshGraph(); renderHost(ip);
+  };
+  const tu = $("#tuya-unlink");
+  if (tu) tu.onclick = async (e) => {
+    e.preventDefault();
+    await api("/api/tuya/link", { method: "PUT", body: { device_id: h.tuya.id, ip: null } });
+    await refreshGraph(); renderHost(ip);
+  };
   $("#btn-custom-ports").onclick = () => {
     const p = $("#custom-ports").value.trim();
     if (p) startScan({ kind: "ports", profile: "standard", targets: [ip], ports: p });
@@ -550,6 +652,7 @@ async function boot() {
   $("#show-zigbee").onchange = applyFilters;
   $("#show-zb-all").onchange = markZigbeeBackbone;
   $("#btn-zigbee-settings").onclick = openZigbeeSettings;
+  $("#btn-tuya-settings").onclick = openTuyaSettings;
   $("#search").oninput = applyFilters;
   $("#search").onkeydown = (e) => { if (e.key === "Enter") { const m = cy.nodes(".match"); if (m.length) selectNode(m[0].id()); } };
   $$(".tabs button").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
@@ -580,6 +683,25 @@ $("#zb-save").onclick = async () => {
     await api("/api/config/zigbee", { method: "PUT", body: { url: $("#zb-url").value.trim(), ...(token ? { token } : {}) } });
     $("#zb-dialog").close();
     startScan({ kind: "zigbee" });
+  } catch (e) { alert(e.message); }
+};
+async function openTuyaSettings() {
+  const cfg = await api("/api/config/tuya");
+  $("#tu-region").innerHTML = cfg.regions.map((r) => `<option ${r === cfg.region ? "selected" : ""}>${r}</option>`).join("");
+  $("#tu-id").value = cfg.access_id;
+  $("#tu-secret").value = "";
+  $("#tu-secret").placeholder = cfg.has_secret ? "(saved — leave blank to keep)" : "Access Secret";
+  $("#tu-gw").value = cfg.gateway_ip;
+  $("#tu-dialog").showModal();
+}
+$("#tu-cancel").onclick = () => $("#tu-dialog").close();
+$("#tu-save").onclick = async () => {
+  const secret = $("#tu-secret").value.trim();
+  try {
+    await api("/api/config/tuya", { method: "PUT", body: { region: $("#tu-region").value, access_id: $("#tu-id").value.trim(),
+      gateway_ip: $("#tu-gw").value.trim() || null, ...(secret ? { access_secret: secret } : {}) } });
+    $("#tu-dialog").close();
+    startScan({ kind: "tuya" });
   } catch (e) { alert(e.message); }
 };
 boot();

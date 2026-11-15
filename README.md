@@ -25,6 +25,7 @@ Requires `nmap`, `iproute2`, `ping`. Optional: `tracepath`, `docker`, `tailscale
 | Docker | `docker ps / network inspect` | Needs your user in the `docker` group |
 | Tailscale | `tailscale status --json` | |
 | Zigbee | Zigbee2MQTT frontend WebSocket (`wss://host:port/api`) | Devices, LQI, battery, availability and the raw network map (real mesh links). Configure via *More scans → Zigbee2MQTT settings* |
+| Tuya | Tuya Cloud OpenAPI (read-only) | Tuya gateway sub-devices; needs a platform.tuya.com Cloud project linked to your Smart Life app (*More scans → Tuya Cloud settings*) |
 
 ### Zigbee
 Zigbee isn't IP, so netmap reads the mesh from Zigbee2MQTT. It connects to the same

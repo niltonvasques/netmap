@@ -233,6 +233,7 @@ def network_findings(data: dict) -> list[dict]:
                 out.append(_f("high", f"Container {c['name']} publishes risky port to all interfaces",
                               ports, None, None, "exposure", f"docker:{c['name']}"))
     out += zigbee_findings(meta)
+    out += tuya_findings(meta)
     return out
 
 
@@ -265,7 +266,6 @@ def zigbee_findings(meta: dict) -> list[dict]:
                       "Everything depends on the coordinator; add mains-powered router devices."))
     links = zb.get("links") or []
     by_ieee = {d["ieee"]: d for d in zb.get("devices", [])}
-    # neighbors per device from the mesh map
     neigh: dict[str, list] = {}
     for l in links:
         neigh.setdefault(l["a"], []).append((l["b"], l.get("lqi") or 0, l.get("parent")))
@@ -302,7 +302,6 @@ def zigbee_findings(meta: dict) -> list[dict]:
         if d["type"] == "EndDevice" and (d.get("power") or "").lower().startswith("mains"):
             out.append(zf("info", "Mains-powered device joined as end device",
                           f"{d['name']} does not route traffic; it won't strengthen the mesh.", d))
-    # routers carrying many children = single points of failure
     if links:
         children: dict[str, list[str]] = {}
         for l in links:
@@ -316,6 +315,51 @@ def zigbee_findings(meta: dict) -> list[dict]:
                 out.append(zf("info", "Zigbee router is parent for many end devices",
                               f"{by_ieee[parent]['name']} → {', '.join(kids)}. Unplugging it orphans them.",
                               by_ieee[parent], "availability"))
+    return out
+
+
+def tuya_findings(meta: dict) -> list[dict]:
+    tu = meta.get("tuya")
+    if not tu or not tu.get("devices"):
+        return []
+    out = []
+    devs = {d["id"]: d for d in tu["devices"]}
+
+    def tf(sev, title, detail, d=None, cat="availability", fid=None, ip=None):
+        return {**_f(sev, title, detail, ip, None, cat, fid or f"tuya:{d['id'] if d else 'x'}:{title}"),
+                "tuya": d["id"] if d and not d.get("lan_ip") else None}
+
+    zigbee_kids = []
+    for d in tu["devices"]:
+        parent = devs.get(d.get("parent"))
+        if d.get("gateway") and d.get("children"):
+            kids = [k for k in tu["devices"] if k.get("parent") == d["id"]]
+            zigbee_kids += kids
+            out.append(tf("info", "Tuya Zigbee devices depend on the cloud",
+                          f"{d['name']} manages {', '.join(k['name'] for k in kids)} through Tuya Cloud: no local "
+                          "mesh/LQI visibility; automations may stop without internet. Consider moving them to "
+                          "Zigbee2MQTT.", d, ip=d.get("lan_ip")))
+        if d.get("online"):
+            continue
+        if parent and not parent.get("online"):
+            continue  # reported via the parent
+        if d.get("category", "").startswith("infrared_"):
+            continue  # virtual IR remotes have no real online state
+        sev = "high" if d.get("gateway") and d.get("children") else "medium"
+        what = "Tuya gateway offline" if sev == "high" else "Tuya device offline"
+        out.append(tf(sev, what, f"{d['name']} ({d.get('product') or d.get('category')})"
+                      + (f" on {parent['name']}" if parent else ""), d, ip=d.get("lan_ip")))
+    for d in tu["devices"]:
+        if d.get("category") == "jtmspro" or "lock" in (d.get("product") or "").lower() or "fechadura" in (d.get("name") or "").lower():
+            out.append(tf("info", "Smart lock depends on a cloud gateway",
+                          f"{d['name']}: make sure the physical key / keypad works when the gateway or internet is down.",
+                          d, "availability"))
+    zb = meta.get("zigbee")
+    if zb and zigbee_kids:
+        out.append(tf("info", "Two separate Zigbee networks",
+                      f"Zigbee2MQTT (channel {zb.get('channel')}) and the Tuya gateway run independent meshes: "
+                      "their devices don't route for each other. Keep them on non-overlapping channels "
+                      "and away from your busiest Wi-Fi channel.", None, "topology", "tuya:two-meshes"))
     return out
 
 
@@ -353,7 +397,7 @@ def guess_type(h: dict, gateway: str | None) -> str:
     if re.search(r"ubiquiti|tp-link|netgear|mikrotik|cisco|aruba|zyxel|d-link|access point|openwrt", text) or \
             re.search(r"(^|\s)(router|ap|mesh|switch|gw|gateway)[\w-]*(\.|\s|$)", " ".join(h.get("hostnames") or []).lower()):
         return "network"
-    if re.search(r"espressif|tuya|shelly|sonoff|xiaomi|philips lighting|signify|tasmota|amazon|google", text):
+    if 6668 in ports or re.search(r"espressif|tuya|shelly|sonoff|xiaomi|philips lighting|signify|tasmota|amazon|google", text):
         return "iot"
     if re.search(r"apple|samsung|oneplus|motorola|huawei|randomized|android|iphone|pixel", text):
         return "mobile"

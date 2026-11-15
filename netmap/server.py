@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import scanners, zigbee
+from . import scanners, tuya, zigbee
 from .analysis import SEV_ORDER, analyze, guess_type
 from .jobs import jobs
 from .store import USER_FIELDS, now, store
@@ -198,6 +198,48 @@ def build_graph() -> dict:
             if nid in node_ids and nid not in linked and d["type"] != "Coordinator":
                 add_edge(coord_id, nid, "zigbee-assumed", "")
 
+    # Tuya devices (cloud): matched ones enrich LAN hosts, children hang off their parent,
+    # unmatched top-level devices hang off a "Tuya Cloud" node
+    tu = meta.get("tuya")
+    if tu and tu.get("devices"):
+        tuya_risk = {}
+        for f in an["findings"]:
+            if f.get("tuya"):
+                tuya_risk[f["tuya"]] = max(tuya_risk.get(f["tuya"], 0), SEV_ORDER[f["severity"]])
+        devs = {d["id"]: d for d in tu["devices"]}
+
+        def tuya_node_id(d):
+            if d.get("lan_ip") and f"host:{d['lan_ip']}" in node_ids:
+                return f"host:{d['lan_ip']}"
+            return f"tuya:{d['id']}"
+
+        for d in tu["devices"]:
+            if d.get("lan_ip") and f"host:{d['lan_ip']}" in node_ids:
+                n = next(x for x in nodes if x["data"]["id"] == f"host:{d['lan_ip']}")
+                n["data"]["tuya_name"] = d["name"]
+                n["data"]["product"] = d.get("product")
+                if not hosts[d["lan_ip"]].get("label"):
+                    n["data"]["label"] = f"{d['name']}\n{d['lan_ip']}"
+        need_cloud = any(not d.get("parent") and tuya_node_id(d).startswith("tuya:") for d in tu["devices"])
+        if need_cloud:
+            add_node("tuya-cloud", label="Tuya Cloud\n(not matched on LAN)", type="tuya-cloud", group="tuya")
+            add_edge("internet", "tuya-cloud", "remote")
+        for d in tu["devices"]:
+            nid = tuya_node_id(d)
+            if nid.startswith("host:"):
+                continue
+            add_node(nid, label=d.get("name") or d["id"], type="tuya-sub", group="tuya",
+                     status="up" if d.get("online") else "down", category=d.get("category"),
+                     product=d.get("product") or "", model=d.get("model") or "", tuya_id=d["id"],
+                     risk=tuya_risk.get(d["id"], 0), gateway_name=(devs.get(d.get("parent")) or {}).get("name"))
+        for d in tu["devices"]:
+            nid = tuya_node_id(d)
+            parent = devs.get(d.get("parent"))
+            if parent:
+                add_edge(tuya_node_id(parent), nid, "tuya", "")
+            elif nid.startswith("tuya:"):
+                add_edge("tuya-cloud", nid, "tuya", "")
+
     # manual links
     for l in data.get("links", []):
         add_edge(l["source"], l["target"], "manual", l.get("label", ""))
@@ -264,7 +306,8 @@ def api_host(ip: str):
         raise HTTPException(404)
     data = store.snapshot()
     from .analysis import host_findings
-    return {**h, "guessed_type": guess_type(h, data["meta"].get("gateway")),
+    tu = next((d for d in (data["meta"].get("tuya") or {}).get("devices", []) if d.get("lan_ip") == ip), None)
+    return {**h, "tuya": tu, "guessed_type": guess_type(h, data["meta"].get("gateway")),
             "findings": host_findings(data["hosts"][ip], data["meta"]),
             "ignored": h.get("ignored_findings", [])}
 
@@ -368,6 +411,8 @@ def api_scan(req: ScanRequest):
         elif k == "zigbee":
             job = jobs.submit(k, "Zigbee2MQTT mesh" + ("" if req.profile == "nomap" else " + network map"),
                               lambda j: zigbee.zigbee_scan(j, networkmap=req.profile != "nomap"))
+        elif k == "tuya":
+            job = jobs.submit(k, "Tuya Cloud gateways + sub-devices", tuya.tuya_scan)
         elif k == "tailscale":
             job = jobs.submit(k, "Tailscale inventory", scanners.tailscale_inventory)
         else:
@@ -427,11 +472,73 @@ def api_put_zb(cfg: ZigbeeConfig):
     return api_get_zb()
 
 
+class TuyaConfig(BaseModel):
+    region: str = "us"
+    access_id: str
+    access_secret: str | None = None
+    gateway_ip: str | None = None
+
+
+@app.get("/api/config/tuya")
+def api_get_tuya():
+    cfg = store.meta("tuya_config") or {}
+    return {"region": cfg.get("region", "us"), "access_id": cfg.get("access_id", ""),
+            "has_secret": bool(cfg.get("access_secret")), "gateway_ip": cfg.get("gateway_ip") or "",
+            "regions": list(tuya.REGIONS)}
+
+
+@app.put("/api/config/tuya")
+def api_put_tuya(cfg: TuyaConfig):
+    if cfg.region not in tuya.REGIONS:
+        raise HTTPException(400, "unknown region")
+    old = store.meta("tuya_config") or {}
+    gw_ip = scanners.validate_target(cfg.gateway_ip) if cfg.gateway_ip else None
+    store.set_meta("tuya_config", {"region": cfg.region, "access_id": cfg.access_id.strip(),
+                                   "access_secret": (cfg.access_secret or "").strip() or old.get("access_secret"),
+                                   "gateway_ip": gw_ip})
+    store.save()
+    return api_get_tuya()
+
+
+class TuyaLink(BaseModel):
+    device_id: str
+    ip: str | None = None  # None/"" = unlink
+
+
+@app.put("/api/tuya/link")
+def api_tuya_link(link: TuyaLink):
+    ip = scanners.validate_target(link.ip) if link.ip else None
+    with store.lock:
+        cfg = store.meta("tuya_config") or {}
+        m = {k: v for k, v in (cfg.get("device_ips") or {}).items() if not (ip and v == ip)}
+        m[link.device_id] = ip
+        cfg["device_ips"] = m
+        store.set_meta("tuya_config", cfg)
+        tu = store.meta("tuya") or {}
+        for d in tu.get("devices", []):
+            if d.get("lan_ip") == ip and d["id"] != link.device_id:
+                d["lan_ip"] = None
+            if d["id"] == link.device_id:
+                d["lan_ip"] = ip
+    store.save()
+    return {"ok": True}
+
+
+@app.get("/api/tuya/devices")
+def api_tuya_devices():
+    return (store.meta("tuya") or {}).get("devices", [])
+
+
 @app.get("/api/export.json")
 def api_export():
     snap = store.snapshot()
     if (snap["meta"].get("zigbee_config") or {}).get("token"):
         snap["meta"]["zigbee_config"]["token"] = "***"
+    if (snap["meta"].get("tuya_config") or {}).get("access_secret"):
+        snap["meta"]["tuya_config"]["access_secret"] = "***"
+    for d in (snap["meta"].get("tuya") or {}).get("devices", []):
+        if d.get("local_key"):
+            d["local_key"] = "***"
     return JSONResponse(snap, headers={"Content-Disposition": "attachment; filename=netmap.json"})
 
 
@@ -470,6 +577,14 @@ def api_report():
             L.append(f"| {d['name']} | {d['type']} | {d.get('vendor') or ''} {d.get('model') or ''} | "
                      f"{d.get('power') or ''} | {d.get('lqi') if d.get('lqi') is not None else ''} | "
                      f"{d.get('battery') if d.get('battery') is not None else ''} | {d.get('availability') or ''} |")
+    tu = data["meta"].get("tuya")
+    if tu and tu.get("devices"):
+        names = {d["id"]: d["name"] for d in tu["devices"]}
+        L += ["", "## Tuya devices", "", "| Name | Category | Product | Parent | LAN IP | Online |",
+              "|---|---|---|---|---|---|"]
+        for d in sorted(tu["devices"], key=lambda d: (names.get(d.get("parent")) or d["name"] or "", d["name"] or "")):
+            L.append(f"| {d['name']} | {d.get('category') or ''} | {d.get('product') or ''} | "
+                     f"{names.get(d.get('parent'), '')} | {d.get('lan_ip') or ''} | {'yes' if d.get('online') else 'NO'} |")
     for ip in sorted(data["hosts"], key=key):
         h = data["hosts"][ip]
         if h.get("notes"):

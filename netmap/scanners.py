@@ -243,6 +243,9 @@ def parse_nmap(root: ET.Element) -> dict:
             state = p.find("state")
             svc = p.find("service")
             key = f"{p.get('protocol')}/{p.get('portid')}"
+            if p.get("portid") == "6668" and svc is not None and svc.get("name") == "irc" and not svc.get("product"):
+                svc.set("name", "tuya-local")
+                svc.set("product", "Tuya local protocol")
             rec["ports"][key] = {
                 "port": int(p.get("portid")), "proto": p.get("protocol"),
                 "state": state.get("state") if state is not None else "unknown",
