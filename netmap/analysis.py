@@ -354,6 +354,29 @@ def tuya_findings(meta: dict) -> list[dict]:
             out.append(tf("info", "Smart lock depends on a cloud gateway",
                           f"{d['name']}: make sure the physical key / keypad works when the gateway or internet is down.",
                           d, "availability"))
+            gw = devs.get(d.get("parent"))
+            if gw and gw.get("local_key"):
+                out.append(tf("high", "Door lock can be unlocked from the LAN",
+                              f"{d['name']} accepts the remote-unlock command (DP 49, a static plaintext key) relayed "
+                              f"locally by {gw['name']} ({gw.get('lan_ip') or '?'}:6668). Anyone with the gateway's "
+                              "local key and network access to it can open the door, even with remote unlock "
+                              "switched off in the app (that switch is only enforced by the cloud). Rotate the key "
+                              "by re-pairing the gateway and block other networks from reaching tcp/6668 on it.",
+                              d, "auth", ip=gw.get("lan_ip")))
+    # Tuya devices reachable from other subnets (e.g. main LAN -> IoT VLAN)
+    self_nets = set()
+    for ip, h in (meta.get("_hosts") or {}).items():
+        if (h.get("extra") or {}).get("is_self"):
+            self_nets.add(".".join(ip.split(".")[:3]))
+    tuya_ips = [ip for ip, h in (meta.get("_hosts") or {}).items()
+                if any(p.get("port") == 6668 and p.get("state") == "open" for p in (h.get("ports") or {}).values())]
+    remote = [ip for ip in tuya_ips if self_nets and ".".join(ip.split(".")[:3]) not in self_nets]
+    if remote:
+        out.append(tf("medium", "IoT devices reachable from the main LAN",
+                      f"{len(remote)} Tuya devices ({', '.join(sorted(remote)[:6])}{'…' if len(remote) > 6 else ''}) "
+                      "accept connections on tcp/6668 from another subnet. Restrict routing/firewall so only "
+                      "trusted hosts (e.g. Home Assistant) can reach the IoT network.", None, "exposure",
+                      "tuya:iot-reachable"))
     zb = meta.get("zigbee")
     if zb and zigbee_kids:
         out.append(tf("info", "Two separate Zigbee networks",
@@ -372,7 +395,7 @@ def analyze(data: dict) -> dict:
         worst = max((SEV_ORDER[f["severity"]] for f in fs), default=0)
         score = sum({4: 40, 3: 15, 2: 6, 1: 2, 0: 0}[SEV_ORDER[f["severity"]]] for f in fs)
         per_host[ip] = {"worst": worst, "score": min(score, 100), "count": len(fs)}
-    all_findings += network_findings(data)
+    all_findings += network_findings({**data, "meta": {**data["meta"], "_hosts": data["hosts"]}})
     all_findings.sort(key=lambda f: -SEV_ORDER[f["severity"]])
     summary = {s: sum(1 for f in all_findings if f["severity"] == s) for s in SEV_ORDER}
     return {"findings": all_findings, "per_host": per_host, "summary": summary}

@@ -5,12 +5,14 @@ description = "Homelab network mapper: discovery, port scans and weak-point anal
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.110",
+    "tinytuya>=1.21.1",
     "uvicorn>=0.29",
     "websockets>=12",
 ]
 
 [project.scripts]
 netmap = "netmap.server:main"
+lockctl = "netmap.lockctl:main"
 
 [build-system]
 requires = ["hatchling"]
