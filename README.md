@@ -5,6 +5,8 @@ Run more scans against any node to add detail, and keep notes on each device. A
 rule engine flags weak points (exposed DBs, telnet/FTP/VNC, cleartext admin UIs, SMB
 signing, outdated SSH, CVEs, unknown devices, double NAT, single points of failure…).
 
+![netmap showing a LAN map with a selected camera and its weak points](docs/screenshot.png)
+
 ```bash
 ./run.sh                 # http://127.0.0.1:8765
 ./run.sh --host 0.0.0.0  # expose to LAN (no auth! only on trusted networks)
@@ -39,6 +41,8 @@ Mesh findings: unauthenticated frontend, permit_join left on, weak or very weak 
 low batteries, offline devices, mains devices joined as end devices (they don't route),
 and routers that are the parent of many end devices (a single point of failure).
 
+![Zigbee mesh with LQI-colored links](docs/screenshot-zigbee.png)
+
 ### Privileges
 Without root, nmap falls back to TCP-connect scans and has no OS detection, UDP or raw ARP.
 To unlock those without running the web app as root:
@@ -57,6 +61,14 @@ Scans can't detect L2 topology (switches, APs, hypervisors). For each node you c
 Everything lives in `data/inventory.json` (override with `NETMAP_DATA=/path`).
 Export via *More scans → Export JSON* or `/api/report.md` (Markdown inventory + findings).
 The Activity tab records changes over time: new hosts, MAC changes, ports opened/closed, hosts going offline.
+
+## Demo data
+The screenshots use a fictional network. To explore it yourself without scanning anything:
+
+```bash
+NETMAP_DATA=/tmp/netmap-demo python scripts/make_demo_data.py
+NETMAP_DATA=/tmp/netmap-demo ./run.sh
+```
 
 ## Layout
 - `netmap/scanners.py`: tool wrappers and nmap XML parsing
